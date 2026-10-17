@@ -1,0 +1,38 @@
+seed: 0
+prices: data/prices/closes.parquet
+events: data/events/events.parquet
+context_len: 260
+horizons: [5, 20]
+stride: 5
+val_start: "2020-01-01"
+test_start: "2022-01-01"
+batch: 256
+
+# each model entry is a backbone block; the run name before '+' picks the entry
+exaone:
+  name: exaone
+  checkpoint: LG-AI-Research/EXAONE-Forecast-for-Finance-1.0
+  revision: e9d7c4e8dcbbb5d0b559c41fddeb409dac152c53
+exaone_vendor:
+  name: exaone
+  checkpoint: LG-AI-Research/EXAONE-Forecast-for-Finance-1.0
+  revision: e9d7c4e8dcbbb5d0b559c41fddeb409dac152c53
+  native: false
+timestral:
+  name: timestral
+  checkpoint: mistralai/Timestral-28M
+  revision: 180698bbf5a50dda3516aa6419798437fb03a430
+timestral_5m:
+  name: timestral
+  checkpoint: mistralai/Timestral-5M
+  revision: bdd20cfc15a3fea0e4cb5ccef37f8d3ca7aa335f
+
+# frozen text encoder for event features; projection is fit on pre-val_start events only
+encoder:
+  name: sentence
+  model_id: BAAI/bge-small-en-v1.5
+  revision: 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
+text_dims: 4
+fusion:
+  name: covariates
+delay_sessions: 20
