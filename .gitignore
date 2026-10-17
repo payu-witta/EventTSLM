@@ -16,3 +16,19 @@ env/
 *.key
 *.cert
 *.p12
+
+# local-only folders, also in .git/info/exclude but that doesn't travel with clones
+DONOTCOMMIT/
+secrets/
+.claude/
+.codex/
+
+# data, outputs, weights, caches
+data/
+runs/
+logs/
+.pytest_cache/
+*.safetensors
+*.ckpt
+*.pt
+*.bin
