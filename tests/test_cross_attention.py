@@ -63,7 +63,6 @@ def test_shapes(b, t, l):
     assert isinstance(plain, torch.Tensor) and torch.equal(plain, out)
     assert torch.allclose(w.sum(-1), torch.ones(b, 4, t))
     assert torch.allclose(f(h[-1:], z[-1:], u[-1:], m[-1:], text_mask=tm[-1:]), out[-1:], rtol=1e-5, atol=1e-6)
-    # a pooled (B, d_text) vector is read as one chunk
     assert torch.allclose(f(h, z[:, 0], u, m), f(h, z[:, :1], u, m), rtol=1e-6, atol=1e-6)
 
 
@@ -106,7 +105,6 @@ def test_metadata_only():
     out, w = f(h, z, u, m, text_mask=none, diagnostics=True)
     assert torch.isfinite(out).all() and not torch.equal(out, h)
     assert (w[..., 0] == 1).all() and not w[..., 1:].any()
-    # one token to attend to, so every position gets the same shift
     d = out - h
     assert torch.allclose(d, d[:, :1].expand_as(d), atol=1e-6)
     assert not torch.equal(f(h, z, 2 * u + 1, m, text_mask=none), out)
@@ -159,9 +157,7 @@ def test_masked_chunks_get_no_attention():
     out, w = f(h, z, u, m, text_mask=tm, diagnostics=True)
     assert not (w[..., 1:] * ~tm[:, None, None]).any()
     assert (w[..., 1:][tm[:, None, None].expand_as(w[..., 1:])] > 0).all()
-    # what sits in a padded slot cannot matter
     assert torch.equal(f(h, torch.where(tm[..., None], z, junk(z.shape)), u, m, text_mask=tm), out)
-    # nor can padding columns that no row uses
     tm[:, 5:] = False
     out = f(h, z, u, m, text_mask=tm)
     assert torch.allclose(f(h, z[:, :5], u, m, text_mask=tm[:, :5]), out, rtol=1e-5, atol=1e-5)
@@ -172,7 +168,6 @@ def test_query_norm():
     h, z, u, m, tm = inputs()
     out = f(h, z, u, m, text_mask=tm)
     assert torch.isfinite(out).all() and not torch.equal(out, h)
-    # the query side is invariant to the scale of the hidden states, so attention is too
     _, w = f(h, z, u, m, text_mask=tm, diagnostics=True)
     assert torch.allclose(f(1000 * h, z, u, m, text_mask=tm, diagnostics=True)[1], w, atol=1e-4)
     assert "norm.weight" in f.state_dict() and "norm.weight" not in make().state_dict()

@@ -13,17 +13,14 @@ class CrossAttention(nn.Module):
             raise ValueError("d_fusion must be divisible by n_heads")
         self.n_heads = n_heads
         self.max_chunks = max_chunks
-        # EXAONE's states at the site have token norms near 1100, which saturates the softmax without it
         self.norm = nn.LayerNorm(d_model) if query_norm else None
         self.q = nn.Linear(d_model, d_fusion)
-        # no text key bias, softmax ignores a shift shared by every chunk key so it would never learn
+        # a key bias cancels in the softmax
         self.k = nn.Linear(d_text, d_fusion, bias=False)
         self.v = nn.Linear(d_text, d_fusion)
-        # metadata is one key/value token in front of the chunks; attended alone it gives every position
-        # the same shift, so metadata-only attention is not query selective and cannot scale like FiLM
         self.meta = nn.Linear(d_meta, 2 * d_fusion)
         self.out = nn.Linear(d_fusion, d_model)
-        # zero output layer, so the fusion starts as the exact identity
+        # zero init so the untrained fusion is the identity
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
         self.gate = nn.Parameter(torch.tensor(float(gate_init)))
@@ -32,8 +29,6 @@ class CrossAttention(nn.Module):
             self.age = nn.Embedding(age_buckets, 2 * d_fusion)
             nn.init.zeros_(self.age.weight)
 
-    # z: (B, L, d_text) chunk vectors from any encoder, or one pooled (B, d_text) vector; u: (B, d_meta) metadata;
-    # text_mask (B, L) and meta_mask (B,) are True for tokens to attend to; age is (B,) or (B, L) bucket ids
     def forward(self, h, z, u, mask, text_mask=None, meta_mask=None, age=None, diagnostics=False):
         if z.dim() == 2:
             z = z[:, None]
@@ -55,7 +50,7 @@ class CrossAttention(nn.Module):
         heads = lambda x: x.unflatten(-1, (self.n_heads, -1)).transpose(1, 2)
         q, k, v = heads(self.q(h if self.norm is None else self.norm(h))), heads(k), heads(v)
         a = q @ k.transpose(-1, -2) / q.shape[-1] ** 0.5
-        # finite fill, so a row with nothing to attend to gets uniform weights instead of nan and is zeroed below
+        # not -inf, a fully masked row would give nan
         a = a.masked_fill(~keep[:, None, None], torch.finfo(a.dtype).min)
         has = keep.any(-1)
         w = a.softmax(-1) * has[:, None, None, None]

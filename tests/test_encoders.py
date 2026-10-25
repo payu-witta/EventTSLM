@@ -113,7 +113,6 @@ def test_chunk_sequence(st, enc, res):
     x, ntok, nchunks, cx, cm = out
     assert cx.shape == (2, nchunks[1], 384) and cm.tolist() == [[True] + [False] * (nchunks[1] - 1), [True] * nchunks[1]]
     assert np.allclose(cx[0, 0], st.encode([SHORT], normalize_embeddings=True)[0], atol=1e-5)
-    # weighting the chunks by the tokens each one adds gives back the document vector
     w = np.array([w for _, _, w in chunk_spans(ntok[1], 448, 32)])
     p = w @ cx[1]
     assert np.allclose(p / np.linalg.norm(p), x[1], atol=1e-5)

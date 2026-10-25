@@ -37,7 +37,7 @@ ap.add_argument("--film-ref", default=str(root / "runs" / "pilot_continued" / "l
 args = ap.parse_args()
 
 t_start = time.time()
-# cudnn convs default to tf32, which is not float32 and makes forecasts depend on batch shape
+# tf32 makes forecasts depend on batch shape
 torch.backends.cudnn.allow_tf32 = False
 torch.backends.cuda.matmul.allow_tf32 = False
 cfg = yaml.safe_load(open(args.config))
@@ -45,7 +45,7 @@ bname, cname = cfg["backbone"]["name"], cfg["comparator"]["name"]
 VARIANTS = {"meta": "cross attention over the metadata token alone, every text chunk masked", "text": "cross attention over the metadata token and the example's own chunks", "mismatch": f"cross attention over the recipient's metadata token and a causal donor's chunks with the donor's mask (map donor_{cfg['donor_seed']})", "text_only": "cross attention over the example's own chunks with the metadata token masked (secondary ablation)"}
 PRIMARY = [("text", "meta"), ("text", "mismatch"), ("text", bname)]
 SECONDARY = [("text", "text_only"), ("text_only", bname), ("meta", bname)]
-# chunk positions are 1-indexed in the bin names
+# bin names are 1-indexed
 BINS = {"1": (0, 1), "2-4": (1, 4), "5-16": (4, 16), "17-64": (16, 64)}
 cohort = Path(args.cohort or Path(args.out) / "cohort")
 out = Path(args.out) / "smoke" if args.smoke else Path(args.out)
@@ -103,7 +103,6 @@ ctx_t, tgt_t, u_t, x_t, tm_t = T(ctx), T(tgt), T(u), T(x), T(cm, torch.bool)
 y0 = ctx_t[:, -1]
 ix = {s: T(i, torch.long) for s, i in idx.items()}
 donor = lambda s: T(np.maximum(ex[f"donor_{s}"].to_numpy(), 0), torch.long)
-# metadata always stays with the recipient; mismatch moves the donor's chunks and mask together
 inputs = {v: conditioning(v, x_t, tm_t, donor(cfg["donor_seed"]) if v == "mismatch" else None) for v in VARIANTS}
 
 bb = build(BACKBONES, cfg["backbone"], device=dev)
@@ -132,7 +131,7 @@ def fill(r):
 
 
 t = time.time()
-# each split is cached in its own batches, so train and val activations are the same whether or not test is scored later
+# per split, so test scoring can't change val batches
 fill(ix["train"])
 fill(ix["val"])
 prefix_s = time.time() - t
@@ -164,7 +163,6 @@ for _ in range(2):
     opt.step()
 checks["grad_abs_max_step1"] = grads[0]
 checks["grad_abs_max_step2"] = grads[1]
-# the output layer starts at zero, so on the first step nothing upstream of it can get a gradient
 checks["grad_step1_only_out"] = all((g > 0) == k.startswith("out.") for k, g in grads[0].items())
 checks["grad_step2_all_nonzero"] = all(g > 0 for g in grads[1].values())
 checks["fusion_max_abs_change_after_2_steps"] = max((a - before[k]).abs().max().item() for k, a in model.fusion.state_dict().items())
@@ -174,7 +172,7 @@ checks["trainable_params"] = sum(p.numel() for p in model.fusion.parameters())
 checks["frozen_requires_grad"] = sum(p.requires_grad for p in bb.model.parameters())
 checks["base_training_mode_modules"] = sum(m.training for m in bb.model.modules())
 print("checks", json.dumps(checks))
-# the cache was built in other batch shapes, so only float32 roundoff is allowed there
+# cached path differs by float roundoff only
 assert checks["token_mask_all_valid"] and all(checks[f"identity_same_batch_exact_{v}"] and checks[f"identity_cached_max_rel_diff_{v}"] < 1e-5 for v in VARIANTS)
 assert checks["grad_step1_only_out"] and checks["grad_step2_all_nonzero"] and checks["frozen_unchanged_after_steps"] and checks["frozen_requires_grad"] == 0 and checks["base_training_mode_modules"] == 0
 
@@ -212,7 +210,6 @@ b = ix["val"][:64]
 nat = native(b)
 z, ext = inputs["text"]
 zb, kw = rows(z, ext, b)
-# real chunk tokens are still passed, every key is just masked out
 off = {"text_mask": torch.zeros_like(kw["text_mask"]), "meta_mask": torch.zeros_like(kw["meta_mask"])}
 with torch.no_grad():
     full = model.forward(ctx_t[b], zb, u_t[b], torch.ones(len(b), device=dev), H, **kw)
@@ -228,7 +225,6 @@ with torch.no_grad():
     checks["trained_meta_only_vs_native_max_rel_diff"] = rel(model.forward(ctx_t[b], zb, u_t[b], torch.ones(len(b), device=dev), H, **kw), nat)
 print("trained checks", {k: v for k, v in checks.items() if k.startswith("trained")})
 assert checks["trained_event_off_same_batch_exact"] and checks["trained_all_masked_same_batch_exact"] and checks["trained_cached_vs_uncached_max_rel_diff"] < 1e-5 and checks["trained_event_off_cached_max_rel_diff"] < 1e-5 and checks["trained_all_masked_cached_max_rel_diff"] < 1e-5
-# with metadata present a row without text is no longer native once trained
 assert checks["trained_meta_only_vs_native_max_rel_diff"] > 0
 fits.to_csv(out / "fits.csv", index=False)
 pd.DataFrame(hists).to_csv(out / "histories.csv", index=False)
@@ -254,7 +250,6 @@ def attention(z, ext):
         _, w = model.fusion(st["h"], zb, u_t[b], mask(st["tokens"], torch.ones(len(b), device=dev)), diagnostics=True, **kw)
         keep = torch.cat([kw["meta_mask"][:, None], kw["text_mask"]], 1).float()
         n = keep.sum(1)
-        # entropy over the attended tokens only; a row with one token has no spread to normalize
         ok = n > 1
         ent = -torch.special.xlogy(w, w).sum(-1) / n.log()[:, None, None]
         acc["entropy_norm"] += float(ent[ok].sum())
@@ -404,7 +399,6 @@ L["text_swap"] = L["text"][keys + ["true"]].assign(**{c: np.mean([L[f"text_s{s}_
 for m in cfg["swap_seeds"]:
     L[f"text_swap{m}"] = L["text"][keys + ["true"]].assign(**{c: np.mean([L[f"text_s{s}_swap{m}"][c] for s in cfg["seeds"]], axis=0) for c in ["pinball", "abs_err"]})
 
-# FiLM numbers are historical references from another architecture, read only and never part of the protocol
 film = {"path": args.film_ref, "used": False}
 fp = Path(args.film_ref)
 if not fp.exists():
@@ -414,7 +408,6 @@ else:
     film["sha"] = file_sha(fp)
     al = {m: L["text"][keys + ["true"]].merge(F.loc[F.model == m, keys + ["true", "pinball", "abs_err"]], on=keys, how="left", suffixes=("", "_film")) for m in ["text", "meta", "mismatch", bname]}
     n_ref = {m: int((F.model == m).sum()) for m in al}
-    # a smoke run scores a subset of the test rows; the full run must match FiLM's rows exactly
     ok = all(len(a) == len(L["text"]) and a["pinball"].notna().all() and (args.smoke or n_ref[m] == len(a)) for m, a in al.items())
     if not ok:
         film["note"] = f"keys do not match the scored test rows ({len(L['text'])} scored rows over both horizons, FiLM rows per model {n_ref})"

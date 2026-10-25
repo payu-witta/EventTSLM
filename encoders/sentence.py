@@ -33,7 +33,6 @@ class Sentence:
         # full documents are tokenized on purpose, the length warning is expected
         self.m.tokenizer.deprecation_warnings["sequence-length-is-longer-than-the-specified-maximum"] = True
 
-    # chunks=True also returns each text's unit chunk vectors, zero padded to (n, max chunks, dim), and their mask
     def encode(self, texts, chunks=False):
         tok = self.m.tokenizer
         toks = tok(list(texts), add_special_tokens=False, truncation=False)["input_ids"]
@@ -74,7 +73,6 @@ class Sentence:
         n = np.bincount(docs, minlength=len(toks))
         if not chunks:
             return x.astype(np.float32), ntok, n
-        # chunks are made in text order, so a chunk's slot is its rank within its text
         slot = np.arange(len(docs)) - np.repeat(np.cumsum(n) - n, n)
         cx = np.zeros((len(toks), n.max(), self.dim), np.float32)
         cx[docs, slot] = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)

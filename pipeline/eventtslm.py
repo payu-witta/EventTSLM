@@ -27,7 +27,6 @@ class EventTSLM:
         torch.manual_seed(seed)
         self.fusion = build(FUSIONS, self.cfg, **self.dims).to(self.backbone.device)
 
-    # kw goes to the fusion untouched, e.g. text_mask and age for cross attention
     def tail(self, state, z, u, event, horizon, **kw):
         return self.backbone.tail(state, horizon, self.fusion(state["h"], z, u, mask(state["tokens"], event), **kw))
 

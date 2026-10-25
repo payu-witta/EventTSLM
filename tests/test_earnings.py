@@ -60,7 +60,6 @@ def test_aggregate_one_example_per_pair():
 
 
 def docs(*ns, dim=3):
-    # chunk k of document d is the constant 10 * d + k + 1, so order is readable off the values
     return [np.full((n, dim), 10 * d + np.arange(1, n + 1)[:, None], np.float32) for d, n in enumerate(ns)]
 
 
@@ -69,7 +68,6 @@ def test_chunk_sequences_keep_document_order_and_pad():
     assert x.shape == (2, 64, 3) and m.shape == (2, 64) and x.dtype == np.float32 and m.dtype == bool
     assert x[0, :5, 0].tolist() == [11, 12, 13, 1, 2] and x[1, :1, 0].tolist() == [21]
     assert m.sum(axis=1).tolist() == [5, 1] and total.tolist() == [5, 1]
-    # mask is packed to the front and padding is exactly zero
     assert (m == (np.arange(64) < m.sum(axis=1)[:, None])).all()
     assert not x[~m].any()
 
@@ -82,7 +80,6 @@ def test_chunk_sequences_cap():
 
 
 def test_chunk_sequences_64_cap_with_documents_stored_at_the_cap():
-    # a 70 chunk document is stored as its first 64, the example still reports all 70 plus the second document
     d = docs(64, 10)
     x, m, total = chunk_sequences(d, [70, 10], [[0, 1], [1, 0]], 64)
     assert total.tolist() == [80, 80] and m.all()

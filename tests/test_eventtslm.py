@@ -159,7 +159,6 @@ def test_cross_attention_trains_only_fusion(model, enc):
     xa = EventTSLM(model.backbone, XCFG, 384, 4)
     ctx, tgt, _, u = batch()
     z, tm = chunks(enc)
-    # row 4 has metadata but no text, row 5 has nothing to attend to
     tm[4:] = False
     mm = torch.tensor([True] * 5 + [False])
     ev = torch.ones(len(ctx))
@@ -176,7 +175,6 @@ def test_cross_attention_trains_only_fusion(model, enc):
         loss.backward()
         seen.append({k: p.grad.abs().max().item() for k, p in xa.fusion.named_parameters()})
         opt.step()
-    # the output layer starts at zero, so everything before it only gets a gradient after one step
     assert seen[0]["out.weight"] > 0 and seen[0]["out.bias"] > 0
     assert all(v == 0 for k, v in seen[0].items() if not k.startswith("out."))
     assert all(v > 0 for v in seen[1].values()) and all(np.isfinite(list(s.values())).all() for s in seen)
@@ -189,7 +187,6 @@ def test_cross_attention_trains_only_fusion(model, enc):
     with torch.no_grad():
         q = xa.forward(ctx, z, u, ev, 20, text_mask=tm, meta_mask=mm)
         other = xa.forward(ctx, z, 2 * u + 1, ev, 20, text_mask=tm, meta_mask=mm)
-    # a metadata-only row moves off native once trained, a row with nothing to attend to never does
     assert torch.equal(q[5], nat[5]) and (q[:5] - nat[:5]).abs().amax(dim=(1, 2)).min() > 0
     assert (other[4] - q[4]).abs().max() > 0 and torch.equal(other[5], nat[5])
 
@@ -224,5 +221,4 @@ def test_fit_validates_with_extra(model, enc):
     hist, ep = fit(xa, cache, z, u, ctx[:, -1], tgt, tr, va, sel, taus, [5, 20], torch.ones(2), cfg, 0, extra=extra)
     score = lambda e: pinball(predict(xa, cache, z, u, va, 20, extra=e), ctx[va, -1], tgt[va], sel, taus, [5, 20]).mean(dim=0).tolist()
     assert np.allclose(score(extra), hist[ep]["val"], rtol=1e-6)
-    # without the mask the padded chunks would count, so validation must have used it
     assert not np.allclose(score(None), hist[ep]["val"], rtol=1e-6)

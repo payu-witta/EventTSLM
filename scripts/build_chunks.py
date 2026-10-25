@@ -49,7 +49,6 @@ def compare(a, b):
     return {"n": len(a), "max_abs_diff": float(np.abs(a - b).max()), "min_cosine": float(cos(a, b).min())}
 
 
-# examples and arrays carry the splits, donors, prices and metadata, so they are copied untouched
 files = {}
 for name in ["examples.parquet", "arrays.npz"]:
     shutil.copyfile(src / name, out / name)
@@ -59,7 +58,7 @@ for name in ["examples.parquet", "arrays.npz"]:
 for name in ["filings.parquet", "texts.parquet"]:
     files[name] = {"source": filesha(src / name)}
 
-# the source cache key comes from the config layout before the refactor, so take it from the source audit
+# the source key predates the config refactor
 old = src / f"emb_{json.loads((src / 'audit.json').read_text())['embedding_key']}.npz"
 files[old.name] = {"source": filesha(old)}
 
@@ -85,7 +84,7 @@ te = 0.0
 if todo:
     enc = build(ENCODERS, ecfg, device=args.device)
     t = time.time()
-    # slices keep the cache resumable if a long run dies
+    # saved per slice so a dead run can resume
     for i in range(0, len(todo), 200):
         part = todo[i:i + 200]
         x, k, n, cx, _ = enc.encode([texts[s] for s in part], chunks=True)
@@ -106,7 +105,6 @@ fs = ok.drop_duplicates("sha").set_index("sha")
 assert (fs.loc[docs, "ntok"].to_numpy() == ntok).all() and (fs.loc[docs, "nchunks"].to_numpy() == counts).all(), "token or chunk counts differ from filings.parquet"
 assert all(prev[s][1] == emb[s][1] and prev[s][2] == emb[s][2] for s in docs), "token or chunk counts differ from the pooled cache"
 
-# row is a filing position here, so the groups point at filings in the order aggregate used
 ok["row"] = np.arange(len(ok))
 ok["exhibit"] = ok["source"] == "exhibit"
 agg, groups = aggregate(ok)
@@ -138,7 +136,6 @@ fmt = {"x": [list(c["x"].shape), str(c["x"].dtype)], "mask": [list(c["mask"].sha
 
 
 def recon(cv, n):
-    # the encoder's pooling: chunks weighted by the tokens each adds
     w = np.array([w for _, _, w in chunk_spans(n, ecfg["chunk"], ecfg["overlap"])])
     v = (w[:, None] * cv).sum(axis=0)
     return (v / np.linalg.norm(v)).astype(np.float32)

@@ -1,4 +1,3 @@
-# cross attention on the FiLM experiment's earnings cohort; chunks are rebuilt from its saved texts, nothing there is changed
 seed: 0
 source_cohort: runs/pilot_continued/cohort
 prices: data/prices/closes.parquet
@@ -6,7 +5,6 @@ events: data/events/events.parquet
 raw: data/events/raw/filings
 context_len: 260
 horizons: [5, 20]
-# origins allowed in each split; labels may not reach the next split's first session (checked)
 splits:
   train: ["2014-01-01", "2019-11-25"]
   val: ["2020-01-02", "2021-11-26"]
@@ -16,7 +14,6 @@ backbone:
   name: exaone
   checkpoint: LG-AI-Research/EXAONE-Forecast-for-Finance-1.0
   revision: e9d7c4e8dcbbb5d0b559c41fddeb409dac152c53
-# frozen secondary comparator
 comparator:
   name: timestral
   checkpoint: mistralai/Timestral-28M
@@ -29,19 +26,15 @@ encoder:
   chunk: 448
   overlap: 32
   batch_size: 64
-# cleaned text shorter than this counts as unusable
 min_chars: 200
 
 fusion:
   name: cross_attention
   d_fusion: 256
   n_heads: 4
-  # tuned on validation only (runs/xattn_tune): the -4.0 default and the bare queries left the gate near closed
-  # and the softmax near one-hot; this pair gave the lowest mean val h=5 pinball over all variants and seeds
   gate_init: 0.0
   query_norm: true
   age_buckets: 0
-  # first 64 chunks in document order, the same cap for every text variant
   max_chunks: 64
 
 seeds: [0, 1, 2]

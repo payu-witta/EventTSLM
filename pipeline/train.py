@@ -19,11 +19,9 @@ def take(cache, i):
     return {k: v[i] for k, v in cache.items()}
 
 
-# extra holds per-example fusion keywords (cross attention's text_mask, meta_mask, age)
 def rows(z, extra, b):
     z, kw = z[b], take(extra or {}, b)
     if "text_mask" in kw and z.dim() == 3:
-        # drop trailing chunk columns that are padding in every row of the batch
         used = kw["text_mask"].any(0).nonzero()
         n = int(used.max()) + 1 if len(used) else 0
         z = z[:, :n]
@@ -31,7 +29,6 @@ def rows(z, extra, b):
     return z, kw
 
 
-# cross attention inputs per variant; metadata always stays with the recipient, a donor swap moves chunks and mask together
 def conditioning(variant, z, text_mask, donor=None):
     if variant not in ("meta", "text", "mismatch", "text_only"):
         raise ValueError(f"unknown variant {variant}")

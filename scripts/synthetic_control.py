@@ -38,7 +38,6 @@ DOWN = [
     "{c} missed estimates on every line, with sales down {p}% and a lower profit forecast."
 ]
 NAMES = ["Acme Corp", "Globex", "Initech", "Umbrella Inc", "Stark Industries", "Wayne Enterprises", "Hooli", "Soylent Co", "Vandelay Industries", "Wonka Holdings"]
-# neutral release boilerplate for the cross attention control; the last HELD are only used for test examples
 FILLER = [
     "This press release contains forward-looking statements within the meaning of the Private Securities Litigation Reform Act of 1995.",
     "Actual results may differ materially from those expressed in any forward-looking statement made by {c}.",
@@ -109,7 +108,7 @@ tr, va, te = [torch.arange(n[i], n[i + 1], device=args.device) for i in range(3)
 
 enc = build(ENCODERS, cfg["encoder"], device=args.device)
 if xattn:
-    # its own stream, so the signal texts and price paths match the FiLM control draw for draw
+    # separate rng keeps the FiLM draws unchanged
     frng = np.random.default_rng(1)
     hi = min(32, cfg["fusion"].get("max_chunks") or 32)
     L = frng.integers(min(8, hi), hi + 1, len(texts))
@@ -121,7 +120,7 @@ if xattn:
         f = [pool[j].format(c=c) for j in frng.integers(0, len(pool), l - 1)]
         seqs.append(f[:p] + [t] + f[p:])
     uniq = sorted(set(sum(seqs, [])))
-    # one sentence is one chunk, so the pooled vector is the chunk vector
+    # each sentence fits in one chunk
     z, _, _ = enc.encode(uniq)
     at = {s: i for i, s in enumerate(uniq)}
     ids = np.zeros((len(texts), L.max()), int)
@@ -179,7 +178,7 @@ for name, zz, kw in runs:
                 zb, kb = rows(zz, kw, b)
                 m = cache["tokens"][b]
                 _, w = model.fusion(cache["h"][b], zb, u[b], m[..., None], diagnostics=True, **kb)
-                # mean over heads and the query positions the fusion edits; column 0 is the metadata token
+                # column 0 is the metadata token
                 w = ((w.mean(1) * m[..., None]).sum(1) / m.sum(1, keepdim=True)).cpu().numpy()
                 meta.append(w[:, 0])
                 w, j = w[:, 1:], pos[b.cpu().numpy()]

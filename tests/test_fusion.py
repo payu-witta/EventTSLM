@@ -11,7 +11,7 @@ from pipeline.events import cal, first_origin
 CFG = {"film": {"name": "film"}, "covariates": {"name": "covariates"}, "cross_attention": {"name": "cross_attention"}}
 HIDDEN = sorted(k for k, c in FUSIONS.items() if c.kind == "hidden")
 DIMS = {"d_text": 8, "d_meta": 3, "d_model": 16}
-# text shape per row: film reads one pooled vector, cross attention a chunk sequence (one chunk would leave q and k untrained)
+# one chunk would leave q and k without gradient
 TEXT = {"film": (8,), "cross_attention": (4, 8)}
 
 

@@ -34,7 +34,6 @@ def aggregate(f):
 
 
 def chunk_sequences(chunks, counts, groups, cap):
-    # chunks[i] is document i's leading chunk vectors, counts[i] its full count; a group's documents are joined in order, then cut at cap
     counts = np.asarray(counts)
     for i, c in enumerate(chunks):
         if len(c) < min(counts[i], cap) or len(c) > counts[i]:
