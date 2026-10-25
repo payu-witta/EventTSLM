@@ -33,6 +33,21 @@ def aggregate(f):
     return ex, [row[g.indices[k]] for k in zip(ex["ticker"], ex["origin"])]
 
 
+def chunk_sequences(chunks, counts, groups, cap):
+    # chunks[i] is document i's leading chunk vectors, counts[i] its full count; a group's documents are joined in order, then cut at cap
+    counts = np.asarray(counts)
+    for i, c in enumerate(chunks):
+        if len(c) < min(counts[i], cap) or len(c) > counts[i]:
+            raise ValueError(f"document {i} stores {len(c)} of {counts[i]} chunks, need all of them or at least {cap}")
+    x = np.zeros((len(groups), cap, chunks[0].shape[1]), np.float32)
+    mask = np.zeros((len(groups), cap), bool)
+    for i, g in enumerate(groups):
+        s = np.concatenate([chunks[j] for j in g])[:cap]
+        x[i, :len(s)] = s
+        mask[i, :len(s)] = True
+    return x, mask, np.array([counts[g].sum() for g in groups])
+
+
 def metadata(ex):
     return np.c_[np.log1p(ex["n"]), np.log1p(ex["minutes"]), ex["exhibit"], np.log1p(ex["tokens"])].astype(np.float64)
 

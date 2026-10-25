@@ -4,7 +4,7 @@ import pytest
 
 from encoders.transforms import pool
 from pipeline.data import sessions
-from pipeline.earnings import aggregate, assign_splits, check_label_gaps, donor_candidates, draw_donors, is_earnings, price_windows, standardize
+from pipeline.earnings import aggregate, assign_splits, chunk_sequences, check_label_gaps, donor_candidates, draw_donors, is_earnings, price_windows, standardize
 from pipeline.events import first_origin
 from pipeline.filings import clean, earnings_exhibit
 
@@ -57,6 +57,38 @@ def test_aggregate_one_example_per_pair():
     x = np.eye(4, 3)[[0, 1, 2, 2]]
     z = pool(x, groups)
     assert np.allclose(z[0], [2 ** -0.5, 2 ** -0.5, 0]) and np.allclose(np.linalg.norm(z, axis=1), 1)
+
+
+def docs(*ns, dim=3):
+    # chunk k of document d is the constant 10 * d + k + 1, so order is readable off the values
+    return [np.full((n, dim), 10 * d + np.arange(1, n + 1)[:, None], np.float32) for d, n in enumerate(ns)]
+
+
+def test_chunk_sequences_keep_document_order_and_pad():
+    x, m, total = chunk_sequences(docs(2, 3, 1), [2, 3, 1], [[1, 0], [2]], 64)
+    assert x.shape == (2, 64, 3) and m.shape == (2, 64) and x.dtype == np.float32 and m.dtype == bool
+    assert x[0, :5, 0].tolist() == [11, 12, 13, 1, 2] and x[1, :1, 0].tolist() == [21]
+    assert m.sum(axis=1).tolist() == [5, 1] and total.tolist() == [5, 1]
+    # mask is packed to the front and padding is exactly zero
+    assert (m == (np.arange(64) < m.sum(axis=1)[:, None])).all()
+    assert not x[~m].any()
+
+
+def test_chunk_sequences_cap():
+    x, m, total = chunk_sequences(docs(3, 4), [3, 4], [[0, 1], [1]], 5)
+    assert x.shape == (2, 5, 3) and total.tolist() == [7, 4]
+    assert x[0, :, 0].tolist() == [1, 2, 3, 11, 12] and m[0].all()
+    assert x[1, :, 0].tolist() == [11, 12, 13, 14, 0] and m[1].tolist() == [True] * 4 + [False]
+
+
+def test_chunk_sequences_64_cap_with_documents_stored_at_the_cap():
+    # a 70 chunk document is stored as its first 64, the example still reports all 70 plus the second document
+    d = docs(64, 10)
+    x, m, total = chunk_sequences(d, [70, 10], [[0, 1], [1, 0]], 64)
+    assert total.tolist() == [80, 80] and m.all()
+    assert x[0, -1, 0] == 64 and x[1, :10, 0].tolist() == list(range(11, 21)) and x[1, 10, 0] == 1
+    with pytest.raises(ValueError):
+        chunk_sequences(docs(60), [70], [[0]], 64)
 
 
 def test_price_windows_need_full_history_without_fill():
