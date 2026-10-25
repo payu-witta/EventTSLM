@@ -79,7 +79,7 @@ def test_any_encoder_dim(d_text):
         f(h, torch.randn(4, 5, d_text + 1), u, m, text_mask=tm)
 
 
-@pytest.mark.parametrize("cfg", [{}, {"age_buckets": 4}, {"d_fusion": 16, "n_heads": 2}])
+@pytest.mark.parametrize("cfg", [{}, {"age_buckets": 4}, {"d_fusion": 16, "n_heads": 2}, {"query_norm": True}])
 def test_zero_init_is_identity(cfg):
     f = make(**cfg)
     h, z, u, m, tm = inputs()
@@ -165,6 +165,17 @@ def test_masked_chunks_get_no_attention():
     tm[:, 5:] = False
     out = f(h, z, u, m, text_mask=tm)
     assert torch.allclose(f(h, z[:, :5], u, m, text_mask=tm[:, :5]), out, rtol=1e-5, atol=1e-5)
+
+
+def test_query_norm():
+    f = scramble(make(query_norm=True))
+    h, z, u, m, tm = inputs()
+    out = f(h, z, u, m, text_mask=tm)
+    assert torch.isfinite(out).all() and not torch.equal(out, h)
+    # the query side is invariant to the scale of the hidden states, so attention is too
+    _, w = f(h, z, u, m, text_mask=tm, diagnostics=True)
+    assert torch.allclose(f(1000 * h, z, u, m, text_mask=tm, diagnostics=True)[1], w, atol=1e-4)
+    assert "norm.weight" in f.state_dict() and "norm.weight" not in make().state_dict()
 
 
 def test_max_chunks():
