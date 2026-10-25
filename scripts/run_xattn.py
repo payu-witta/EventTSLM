@@ -31,6 +31,7 @@ ap.add_argument("--cohort", help="cohort directory, default <out>/cohort")
 ap.add_argument("--device", default="cuda")
 ap.add_argument("--smoke", type=int, default=0, help="first n examples per split, 2 epochs, one seed, written to <out>/smoke")
 ap.add_argument("--score-test", action="store_true", help="lock the protocol and score the test split; without it the run stops after validation")
+ap.add_argument("--lock-only", action="store_true", help="write the protocol lock from the existing adapters, then stop before any test computation; never trains")
 ap.add_argument("--revision", default="", help="reason for evaluating under a protocol that differs from the locked one")
 ap.add_argument("--film-ref", default=str(root / "runs" / "pilot_continued" / "losses.parquet"), help="FiLM test losses, read only, shown as historical references")
 args = ap.parse_args()
@@ -188,6 +189,8 @@ for v in VARIANTS:
         key = digest(cohort_sha, {c: cfg[c] for c in train_keys}, cfg["backbone"], cfg["fusion"], prep, v, s, [len(i) for i in idx.values()])
         ck = torch.load(f, weights_only=False) if f.exists() else None
         reused = ck is not None and ck["key"] == key
+        if not reused and args.lock_only:
+            raise SystemExit(f"{f} is missing or was trained under other settings; --lock-only never trains")
         if not reused:
             t = time.time()
             hist, ep = fit(model, cache, z, u_t, y0, tgt_t, ix["train"], ix["val"], sel, taus, hz, sc, cfg, s, extra=ext)
@@ -305,6 +308,7 @@ for a, b in [("text", "meta"), ("text", "mismatch"), ("text", bname), ("text", "
         vc.append({"a": a, "b": b, "h": h, "n": len(d), "diff": float(d.mean()), "rel_to_b": float(d.mean() / db["pinball"].mean()), "a_better_share": float((d < 0).mean())})
 vc = pd.DataFrame(vc)
 vc.to_csv(out / "val_contrasts.csv", index=False)
+pd.concat([d[keys + ["pinball"]].assign(model=k) for k, d in VL.items()], ignore_index=True).to_parquet(out / "val_losses.parquet", index=False)
 val_s = time.time() - t
 
 commit, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain", "--untracked-files=no"))
@@ -319,7 +323,7 @@ lines += ["Seed-averaged per-example val contrasts, a - b in pinball (negative f
 lines += ["Chunk truncation on these rows.", "", md(tv), ""]
 (out / "val_summary.md").write_text("\n".join(lines) + "\n")
 print("\n".join(lines))
-if not args.score_test:
+if not (args.score_test or args.lock_only):
     print("stopped before the test split: no prefix cache, forecasts or losses were computed for test rows; review the validation outputs, then rerun with --score-test")
     raise SystemExit(0)
 
@@ -358,6 +362,9 @@ if pf.exists():
         (out / "revisions.json").write_text(json.dumps(rev, indent=2) + "\n")
 if not pf.exists() or json.loads(pf.read_text())["lock"] != lock:
     pf.write_text(json.dumps({"lock": lock, "written_utc": datetime.now(timezone.utc).isoformat(), "commit": commit, "dirty": dirty, **protocol}, indent=2, default=str) + "\n")
+if args.lock_only:
+    print(f"protocol {lock} written; stopped before the test split, nothing was computed for test rows")
+    raise SystemExit(0)
 with open(out / "evaluations.jsonl", "a") as fh:
     fh.write(json.dumps({"utc": datetime.now(timezone.utc).isoformat(), "lock": lock, "commit": commit, "label": "exploratory"}) + "\n")
 print(f"protocol {lock} written before scoring the test split (exploratory)")
