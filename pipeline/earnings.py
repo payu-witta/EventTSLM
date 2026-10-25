@@ -35,16 +35,18 @@ def aggregate(f):
 
 def chunk_sequences(chunks, counts, groups, cap):
     counts = np.asarray(counts)
-    for i, c in enumerate(chunks):
-        if len(c) < min(counts[i], cap) or len(c) > counts[i]:
-            raise ValueError(f"document {i} stores {len(c)} of {counts[i]} chunks, need all of them or at least {cap}")
+    stored = np.array([len(c) for c in chunks])
+    bad = np.flatnonzero((stored < np.minimum(counts, cap)) | (stored > counts))
+    if len(bad):
+        i = bad[0]
+        raise ValueError(f"document {i} stores {stored[i]} of {counts[i]} chunks, need all of them or at least {cap}")
     x = np.zeros((len(groups), cap, chunks[0].shape[1]), np.float32)
-    mask = np.zeros((len(groups), cap), bool)
+    n = np.zeros(len(groups), int)
     for i, g in enumerate(groups):
         s = np.concatenate([chunks[j] for j in g])[:cap]
         x[i, :len(s)] = s
-        mask[i, :len(s)] = True
-    return x, mask, np.array([counts[g].sum() for g in groups])
+        n[i] = len(s)
+    return x, np.arange(cap) < n[:, None], np.array([counts[g].sum() for g in groups])
 
 
 def metadata(ex):

@@ -119,7 +119,7 @@ if xattn:
         pool = FILLER[-HELD:] if i >= n[2] else FILLER[:-HELD]
         f = [pool[j].format(c=c) for j in frng.integers(0, len(pool), l - 1)]
         seqs.append(f[:p] + [t] + f[p:])
-    uniq = sorted(set(sum(seqs, [])))
+    uniq = sorted({s for q in seqs for s in q})
     # each sentence fits in one chunk
     z, _, _ = enc.encode(uniq)
     at = {s: i for i, s in enumerate(uniq)}

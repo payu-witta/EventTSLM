@@ -69,11 +69,11 @@ class Sentence:
         # chunks are weighted by the tokens they add, so the overlap is not counted twice
         x = np.zeros((len(toks), self.dim))
         np.add.at(x, docs, np.array(ws)[:, None] * vecs)
-        x /= np.linalg.norm(x, axis=1, keepdims=True)
+        x = (x / np.linalg.norm(x, axis=1, keepdims=True)).astype(np.float32)
         n = np.bincount(docs, minlength=len(toks))
         if not chunks:
-            return x.astype(np.float32), ntok, n
+            return x, ntok, n
         slot = np.arange(len(docs)) - np.repeat(np.cumsum(n) - n, n)
         cx = np.zeros((len(toks), n.max(), self.dim), np.float32)
         cx[docs, slot] = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
-        return x.astype(np.float32), ntok, n, cx, np.arange(n.max()) < n[:, None]
+        return x, ntok, n, cx, np.arange(n.max()) < n[:, None]

@@ -42,6 +42,10 @@ def native(model, ctx):
         return model.backbone.model(context=ctx, num_output_patches=2).quantile_preds[..., :20]
 
 
+def quantiles(model):
+    return [int(np.flatnonzero(np.isclose(model.backbone.levels, t))[0]) for t in COMMON_LEVELS], torch.tensor(COMMON_LEVELS, dtype=torch.float32)
+
+
 def scramble(model, seed=1):
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
@@ -93,8 +97,7 @@ def test_only_adapter_trains(model):
     assert not any(p.requires_grad for p in model.backbone.model.parameters())
     assert not any(m.training for m in model.backbone.model.modules())
     opt = torch.optim.AdamW(model.fusion.parameters(), lr=1e-3, weight_decay=0.01)
-    sel = [int(np.flatnonzero(np.isclose(model.backbone.levels, t))[0]) for t in COMMON_LEVELS]
-    taus = torch.tensor(COMMON_LEVELS, dtype=torch.float32)
+    sel, taus = quantiles(model)
     cache = model.backbone.prefix(ctx, 20)
     seen = []
     for _ in range(2):
@@ -117,8 +120,8 @@ def test_torch_pinball_matches_evaluator(model):
     ctx, tgt, z, u = batch()
     with torch.no_grad():
         q = model.forward(ctx, z, u, torch.ones(len(ctx)), 20)
-    sel = [int(np.flatnonzero(np.isclose(model.backbone.levels, t))[0]) for t in COMMON_LEVELS]
-    p = pinball(q, ctx[:, -1], tgt, sel, torch.tensor(COMMON_LEVELS, dtype=torch.float32), [5, 20]).numpy()
+    sel, taus = quantiles(model)
+    p = pinball(q, ctx[:, -1], tgt, sel, taus, [5, 20]).numpy()
     w = {"context": ctx.numpy(), "target": tgt.numpy(), "ticker": np.array(list("abcdef"), dtype=object), "origin": np.arange(6)}
     ref = losses(w, model.backbone.levels, np.sort(to_numpy(q), axis=-1), [5, 20])
     assert np.allclose(p[:, 0], ref[ref.h == 5]["pinball"], rtol=1e-4, atol=1e-7)
@@ -164,8 +167,7 @@ def test_cross_attention_trains_only_fusion(model, enc):
     ev = torch.ones(len(ctx))
     sha = weights_sha(model.backbone.model)
     opt = torch.optim.AdamW(xa.fusion.parameters(), lr=1e-3, weight_decay=0.01)
-    sel = [int(np.flatnonzero(np.isclose(model.backbone.levels, t))[0]) for t in COMMON_LEVELS]
-    taus = torch.tensor(COMMON_LEVELS, dtype=torch.float32)
+    sel, taus = quantiles(model)
     cache = model.backbone.prefix(ctx, 20)
     seen = []
     for _ in range(2):
@@ -194,8 +196,7 @@ def test_cross_attention_trains_only_fusion(model, enc):
 def test_legacy_film_fit_and_predict(model):
     ctx, tgt, z, u = batch(12, seed=4)
     cache = model.backbone.prefix(ctx, 20)
-    sel = [int(np.flatnonzero(np.isclose(model.backbone.levels, t))[0]) for t in COMMON_LEVELS]
-    taus = torch.tensor(COMMON_LEVELS, dtype=torch.float32)
+    sel, taus = quantiles(model)
     cfg = {"lr": 1e-3, "weight_decay": 0.01, "clip": 1.0, "batch": 4, "epochs": 2, "patience": 5}
     tr, va = torch.arange(8), torch.arange(8, 12)
     hist, ep = fit(model, cache, z, u, ctx[:, -1], tgt, tr, va, sel, taus, [5, 20], torch.ones(2), cfg, 0)
@@ -214,8 +215,7 @@ def test_fit_validates_with_extra(model, enc):
     ctx, tgt, _, u = batch()
     z, extra = conditioning("text", *chunks(enc))
     cache = model.backbone.prefix(ctx, 20)
-    sel = [int(np.flatnonzero(np.isclose(model.backbone.levels, t))[0]) for t in COMMON_LEVELS]
-    taus = torch.tensor(COMMON_LEVELS, dtype=torch.float32)
+    sel, taus = quantiles(model)
     cfg = {"lr": 1e-2, "weight_decay": 0.01, "clip": 1.0, "batch": 2, "epochs": 2, "patience": 5}
     tr, va = torch.arange(4), torch.arange(4, 6)
     hist, ep = fit(xa, cache, z, u, ctx[:, -1], tgt, tr, va, sel, taus, [5, 20], torch.ones(2), cfg, 0, extra=extra)
