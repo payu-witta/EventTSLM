@@ -107,6 +107,23 @@ def test_whole_text_is_the_models_own_encode(st):
     assert ntok[1] == len(st.tokenizer(LONG, add_special_tokens=False)["input_ids"]) and nchunks.tolist() == [1, 1]
 
 
+def test_chunk_sequence(st, enc, res):
+    out = enc.encode([SHORT, LONG], chunks=True)
+    assert all(np.array_equal(a, b) for a, b in zip(out, res))
+    x, ntok, nchunks, cx, cm = out
+    assert cx.shape == (2, nchunks[1], 384) and cm.tolist() == [[True] + [False] * (nchunks[1] - 1), [True] * nchunks[1]]
+    assert np.allclose(cx[0, 0], st.encode([SHORT], normalize_embeddings=True)[0], atol=1e-5)
+    # weighting the chunks by the tokens each one adds gives back the document vector
+    w = np.array([w for _, _, w in chunk_spans(ntok[1], 448, 32)])
+    p = w @ cx[1]
+    assert np.allclose(p / np.linalg.norm(p), x[1], atol=1e-5)
+
+
+def test_whole_text_sequence_is_one_chunk():
+    x, _, _, cx, cm = Sentence(MODEL, REV).encode([SHORT, LONG], chunks=True)
+    assert cx.shape == (2, 1, 384) and np.array_equal(cx[:, 0], x) and cm.shape == (2, 1) and cm.all()
+
+
 def test_registry_has_test_configs():
     assert set(CFG) == set(ENCODERS)
 
@@ -120,3 +137,15 @@ def test_encoder_contract(name):
     assert np.array_equal(x[0], x[2])
     assert ntok.shape == nchunks.shape == (3,) and (ntok > 0).all() and (nchunks >= 1).all()
     assert np.array_equal(e.encode([SHORT, LONG, SHORT])[0], x)
+
+
+@pytest.mark.parametrize("name", sorted(ENCODERS))
+def test_encoder_chunk_contract(name):
+    e = build(ENCODERS, CFG[name])
+    out = e.encode([SHORT, LONG, SHORT], chunks=True)
+    assert len(out) == 5 and all(np.array_equal(a, b) for a, b in zip(out, e.encode([SHORT, LONG, SHORT])))
+    _, _, nchunks, cx, cm = out
+    assert cx.shape == (3, nchunks.max(), e.dim) and cx.dtype == np.float32
+    assert cm.shape == cx.shape[:2] and cm.dtype == bool and (cm.sum(1) == nchunks).all() and cm[:, 0].all()
+    assert not cx[~cm].any() and np.allclose(np.linalg.norm(cx[cm], axis=1), 1, atol=1e-5)
+    assert np.array_equal(cx[0], cx[2])

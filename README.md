@@ -7,7 +7,7 @@ Event text goes through a text encoder, a fusion step, and a frozen TSFM backbon
 ## Layout
 
 encoders/
-- text to vectors (`sentence`: any sentence-transformers model, whole text or chunked), plus PCA and pooling
+- text to vectors (`sentence`: any sentence-transformers model, whole text or chunked, optionally keeping the chunk sequence), plus PCA and pooling
 
 fusion/
 - how the vectors reach the backbone: `film` (scale and shift of backbone hidden states) or `covariates` (past covariate channels)
