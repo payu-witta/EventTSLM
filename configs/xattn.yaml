@@ -36,7 +36,10 @@ fusion:
   name: cross_attention
   d_fusion: 256
   n_heads: 4
-  gate_init: -4.0
+  # tuned on validation only (runs/xattn_tune): the -4.0 default and the bare queries left the gate near closed
+  # and the softmax near one-hot; this pair gave the lowest mean val h=5 pinball over all variants and seeds
+  gate_init: 0.0
+  query_norm: true
   age_buckets: 0
   # first 64 chunks in document order, the same cap for every text variant
   max_chunks: 64
