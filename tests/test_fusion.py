@@ -8,9 +8,11 @@ from pipeline.eventtslm import build
 from pipeline.events import cal, first_origin
 
 # one entry per registered fusion, so a new fusion fails here until it has a test config
-CFG = {"film": {"name": "film"}, "covariates": {"name": "covariates"}}
+CFG = {"film": {"name": "film"}, "covariates": {"name": "covariates"}, "cross_attention": {"name": "cross_attention"}}
 HIDDEN = sorted(k for k, c in FUSIONS.items() if c.kind == "hidden")
 DIMS = {"d_text": 8, "d_meta": 3, "d_model": 16}
+# text shape per row: film reads one pooled vector, cross attention a chunk sequence (one chunk would leave q and k untrained)
+TEXT = {"film": (8,), "cross_attention": (4, 8)}
 
 
 def test_registry_has_test_configs():
@@ -23,7 +25,7 @@ def test_hidden_fusion_contract(name):
     torch.manual_seed(0)
     f = build(FUSIONS, CFG[name], **DIMS)
     g = torch.Generator().manual_seed(1)
-    h, z, u = torch.randn(5, 7, 16, generator=g), torch.randn(5, 8, generator=g), torch.randn(5, 3, generator=g)
+    h, z, u = torch.randn(5, 7, 16, generator=g), torch.randn(5, *TEXT[name], generator=g), torch.randn(5, 3, generator=g)
     ones = torch.ones(5, 7, 1)
     assert isinstance(f.site, str)
     assert torch.equal(f(h, z, u, ones), h)
