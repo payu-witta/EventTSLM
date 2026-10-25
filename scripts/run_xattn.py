@@ -27,6 +27,7 @@ from pipeline.train import conditioning, fit, pinball, predict, rows, take, to_n
 ap = argparse.ArgumentParser()
 ap.add_argument("--config", default=str(root / "configs" / "xattn.yaml"))
 ap.add_argument("--out", default=str(root / "runs" / "xattn"))
+ap.add_argument("--cohort", help="cohort directory, default <out>/cohort")
 ap.add_argument("--device", default="cuda")
 ap.add_argument("--smoke", type=int, default=0, help="first n examples per split, 2 epochs, one seed, written to <out>/smoke")
 ap.add_argument("--score-test", action="store_true", help="lock the protocol and score the test split; without it the run stops after validation")
@@ -45,7 +46,7 @@ PRIMARY = [("text", "meta"), ("text", "mismatch"), ("text", bname)]
 SECONDARY = [("text", "text_only"), ("text_only", bname), ("meta", bname)]
 # chunk positions are 1-indexed in the bin names
 BINS = {"1": (0, 1), "2-4": (1, 4), "5-16": (4, 16), "17-64": (16, 64)}
-cohort = Path(args.out) / "cohort"
+cohort = Path(args.cohort or Path(args.out) / "cohort")
 out = Path(args.out) / "smoke" if args.smoke else Path(args.out)
 if args.smoke:
     cfg |= {"epochs": 2, "seeds": cfg["seeds"][:1], "resamples": 200}
