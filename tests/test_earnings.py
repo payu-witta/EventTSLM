@@ -26,6 +26,8 @@ def filings(rows):
 def test_is_earnings():
     ev = pd.DataFrame({"event_type": ["8-K", "8-K", "8-K/A", "8-K"], "items": ["2.02,9.01", "7.01,9.01", "2.02", "1.01,2.02"]})
     assert is_earnings(ev).tolist() == [True, False, False, True]
+    ev = pd.DataFrame({"event_type": ["8-K", "8-K", "8-K"], "items": ["1.01, 2.02 ,9.01", None, "12.02"]})
+    assert is_earnings(ev).tolist() == [True, False, False]
 
 
 def test_after_close_and_half_day_roll_forward():
@@ -112,8 +114,10 @@ def test_standardize_uses_train_rows_only():
 
 
 def test_earnings_exhibit_choice():
-    assert earnings_exhibit([("8-K", "/a.htm"), ("EX-99", "/b.htm"), ("EX-99.1", "/c.htm")]) == ("EX-99.1", "/c.htm")
-    assert earnings_exhibit([("8-K", "/a.htm"), ("EX-99", "/b.htm"), ("EX-99.2", "/c.htm")]) == ("EX-99", "/b.htm")
+    primary = "Item 2.02 Results of Operations and Financial Condition. Attached as Exhibit 99.1 is our release."
+    assert earnings_exhibit([("8-K", "/a.htm"), ("EX-99", "/b.htm"), ("EX-99.1", "/c.htm")], primary) == ("EX-99.1", "/c.htm")
+    assert earnings_exhibit([("8-K", "/a.htm"), ("EX-99", "/b.htm"), ("EX-99.2", "/c.htm")], primary) is None
+    assert earnings_exhibit([("EX-99.1", "/c.htm")]) is None
     assert earnings_exhibit([("8-K", "/a.htm"), ("GRAPHIC", "/g.jpg")]) is None
 
 

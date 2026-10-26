@@ -63,3 +63,17 @@ Outputs go to `runs/` and data to `data/`, both gitignored. `run_continued.py` l
 | text encoder | BAAI/bge-small-en-v1.5 | MIT |
 
 Exact revisions are pinned in `configs/`.
+
+## Leakage audit
+
+Run `python scripts/audit_data.py --help` for read-only event, SEC timestamp,
+price, donor and cohort checks. Supply the cohort arrays and embedding cache to
+check saved tensors against their sources; supplying raw prices also identifies
+context and label windows that cross corporate actions. The report lists which
+checks ran and distinguishes errors from review warnings.
+
+Earnings text now follows explicit current-filing exhibit references in Item
+2.02, with source hashes and fallback reasons recorded in the cohort. See [the
+T/HON audit report](docs/leakage_audit.md) for evidence, validation, commands and
+remaining limits, and [the HON trace](docs/hon_event_trace.md) for the exhibit
+selection fix.
