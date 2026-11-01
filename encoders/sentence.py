@@ -33,13 +33,14 @@ class Sentence:
         # full documents are tokenized on purpose, the length warning is expected
         self.m.tokenizer.deprecation_warnings["sequence-length-is-longer-than-the-specified-maximum"] = True
 
-    def encode(self, texts):
+    def encode(self, texts, chunks=False):
         tok = self.m.tokenizer
         toks = tok(list(texts), add_special_tokens=False, truncation=False)["input_ids"]
         ntok = np.array([len(t) for t in toks])
         if self.chunk is None:
             x = self.m.encode(list(texts), batch_size=self.batch_size, normalize_embeddings=True, convert_to_numpy=True).astype(np.float32)
-            return x, ntok, np.ones(len(toks), dtype=int)
+            n = np.ones(len(toks), dtype=int)
+            return (x, ntok, n, x[:, None], np.ones((len(x), 1), bool)) if chunks else (x, ntok, n)
         limit = min(self.m.max_seq_length, tok.model_max_length)
         # transformers 5 has no build_inputs_with_special_tokens, so read the wrapping off a probe
         probe = tok("a")["input_ids"]
@@ -68,5 +69,11 @@ class Sentence:
         # chunks are weighted by the tokens they add, so the overlap is not counted twice
         x = np.zeros((len(toks), self.dim))
         np.add.at(x, docs, np.array(ws)[:, None] * vecs)
-        x /= np.linalg.norm(x, axis=1, keepdims=True)
-        return x.astype(np.float32), ntok, np.bincount(docs, minlength=len(toks))
+        x = (x / np.linalg.norm(x, axis=1, keepdims=True)).astype(np.float32)
+        n = np.bincount(docs, minlength=len(toks))
+        if not chunks:
+            return x, ntok, n
+        slot = np.arange(len(docs)) - np.repeat(np.cumsum(n) - n, n)
+        cx = np.zeros((len(toks), n.max(), self.dim), np.float32)
+        cx[docs, slot] = vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
+        return x, ntok, n, cx, np.arange(n.max()) < n[:, None]

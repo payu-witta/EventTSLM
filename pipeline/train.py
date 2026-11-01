@@ -19,24 +19,45 @@ def take(cache, i):
     return {k: v[i] for k, v in cache.items()}
 
 
+def rows(z, extra, b):
+    z, kw = z[b], take(extra or {}, b)
+    if "text_mask" in kw and z.dim() == 3:
+        used = kw["text_mask"].any(0).nonzero()
+        n = int(used.max()) + 1 if len(used) else 0
+        z = z[:, :n]
+        kw |= {k: kw[k][:, :n] for k in ("text_mask", "age") if k in kw and kw[k].dim() == 2}
+    return z, kw
+
+
+def conditioning(variant, z, text_mask, donor=None):
+    if variant not in ("meta", "text", "mismatch", "text_only"):
+        raise ValueError(f"unknown variant {variant}")
+    if variant == "meta":
+        text_mask = torch.zeros_like(text_mask)
+    if variant == "mismatch":
+        z, text_mask = z[donor], text_mask[donor]
+    return z, {"text_mask": text_mask, "meta_mask": torch.full((len(z),), variant != "text_only", device=z.device)}
+
+
 @torch.no_grad()
-def predict(model, cache, z, u, idx, horizon, event=None, batch=256):
+def predict(model, cache, z, u, idx, horizon, event=None, batch=256, extra=None):
     out = []
     for i in range(0, len(idx), batch):
         b = idx[i:i + batch]
         e = torch.ones(len(b), device=z.device) if event is None else event[b]
-        out.append(model.tail(take(cache, b), z[b], u[b], e, horizon))
+        zb, kw = rows(z, extra, b)
+        out.append(model.tail(take(cache, b), zb, u[b], e, horizon, **kw))
     return torch.cat(out)
 
 
-def fit(model, cache, z, u, y0, target, tr, va, sel, taus, horizons, scales, cfg, seed):
+def fit(model, cache, z, u, y0, target, tr, va, sel, taus, horizons, scales, cfg, seed, extra=None):
     H = max(horizons)
     model.reset(seed)
     opt = torch.optim.AdamW(model.fusion.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     g = torch.Generator().manual_seed(seed)
 
     def val():
-        p = pinball(predict(model, cache, z, u, va, H), y0[va], target[va], sel, taus, horizons).mean(dim=0)
+        p = pinball(predict(model, cache, z, u, va, H, extra=extra), y0[va], target[va], sel, taus, horizons).mean(dim=0)
         return p.tolist()
 
     hist = [{"epoch": 0, "train": float("nan"), "val": val()}]
@@ -46,7 +67,8 @@ def fit(model, cache, z, u, y0, target, tr, va, sel, taus, horizons, scales, cfg
         tot, n = 0.0, 0
         for i in range(0, len(perm), cfg["batch"]):
             b = perm[i:i + cfg["batch"]]
-            q = model.tail(take(cache, b), z[b], u[b], torch.ones(len(b), device=z.device), H)
+            zb, kw = rows(z, extra, b)
+            q = model.tail(take(cache, b), zb, u[b], torch.ones(len(b), device=z.device), H, **kw)
             loss = (pinball(q, y0[b], target[b], sel, taus, horizons) / scales).mean()
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss at epoch {epoch}")

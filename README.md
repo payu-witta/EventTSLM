@@ -7,10 +7,10 @@ Event text goes through a text encoder, a fusion step, and a frozen TSFM backbon
 ## Layout
 
 encoders/
-- text to vectors (`sentence`: any sentence-transformers model, whole text or chunked), plus PCA and pooling
+- text to vectors (`sentence`: any sentence-transformers model, whole text or chunked, optionally keeping the chunk sequence), plus PCA and pooling
 
 fusion/
-- how the vectors reach the backbone: `film` (scale and shift of backbone hidden states) or `covariates` (past covariate channels)
+- how the vectors reach the backbone: `film` (scale and shift of backbone hidden states), `cross_attention` (backbone hidden states attend over a metadata token and masked text chunk vectors of any encoder dimension), or `covariates` (past covariate channels)
 
 backbones/
 - frozen TSFMs: `exaone`, `timestral`; `naive.py` is the zero-change baseline

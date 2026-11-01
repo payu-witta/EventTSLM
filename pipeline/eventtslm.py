@@ -27,9 +27,9 @@ class EventTSLM:
         torch.manual_seed(seed)
         self.fusion = build(FUSIONS, self.cfg, **self.dims).to(self.backbone.device)
 
-    def tail(self, state, z, u, event, horizon):
-        return self.backbone.tail(state, horizon, self.fusion(state["h"], z, u, mask(state["tokens"], event)))
+    def tail(self, state, z, u, event, horizon, **kw):
+        return self.backbone.tail(state, horizon, self.fusion(state["h"], z, u, mask(state["tokens"], event), **kw))
 
-    def forward(self, context, z, u, event, horizon):
+    def forward(self, context, z, u, event, horizon, **kw):
         m = mask(self.backbone.tokens(context, horizon), event)
-        return self.backbone.forward(context, horizon, lambda h: self.fusion(h, z, u, m))
+        return self.backbone.forward(context, horizon, lambda h: self.fusion(h, z, u, m, **kw))
