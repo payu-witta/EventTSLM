@@ -1,10 +1,10 @@
 seed: 0
+source_cohort: runs/pilot_continued/cohort
 prices: data/prices/closes.parquet
 events: data/events/events.parquet
 raw: data/events/raw/filings
 context_len: 260
 horizons: [5, 20]
-# origins allowed in each split; labels may not reach the next split's first session (checked)
 splits:
   train: ["2014-01-01", "2019-11-25"]
   val: ["2020-01-02", "2021-11-26"]
@@ -14,7 +14,6 @@ backbone:
   name: exaone
   checkpoint: LG-AI-Research/EXAONE-Forecast-for-Finance-1.0
   revision: e9d7c4e8dcbbb5d0b559c41fddeb409dac152c53
-# frozen secondary comparator
 comparator:
   name: timestral
   checkpoint: mistralai/Timestral-28M
@@ -22,17 +21,21 @@ comparator:
 
 encoder:
   name: sentence
-  model_id: FinLang/finance-embeddings-investopedia
-  revision: 37d7594d02e3d656a241e099e39ac50ab921f999
+  model_id: ProsusAI/finbert
+  revision: 0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031
   chunk: 448
   overlap: 32
   batch_size: 64
-# cleaned text shorter than this counts as unusable
 min_chars: 200
 
 fusion:
-  name: film
-  hidden: 32
+  name: cross_attention
+  d_fusion: 256
+  n_heads: 4
+  gate_init: 0.0
+  query_norm: true
+  age_buckets: 0
+  max_chunks: 64
 
 seeds: [0, 1, 2]
 lr: 0.001
