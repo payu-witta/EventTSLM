@@ -1,5 +1,3 @@
-"""Cross-check exported cohort artifacts without running any model."""
-
 import numpy as np
 import pandas as pd
 
@@ -8,12 +6,6 @@ from pipeline.earnings import aggregate, metadata, price_windows
 
 
 def audit_action_windows(examples, closes, raw, config):
-    """Enumerate action boundaries crossed within contexts or origin-relative labels.
-
-    An action on the first context observation does not cross two observations
-    inside that context. An action at the origin can cross the context but not
-    the forward return label; an action at the final target date does cross it.
-    """
     missing = sorted({"ticker", "origin"} - set(examples))
     raw_missing = sorted({"ticker", "date", "splits"} - set(raw))
     if missing or raw_missing:
@@ -41,7 +33,7 @@ def audit_action_windows(examples, closes, raw, config):
     for action in actions.itertuples(index=False):
         date = pd.Timestamp(action.date)
         if date not in idx:
-            # A wider raw-price history may legitimately contain earlier/later actions.
+            # raw history can run wider than closes
             if idx.empty or date < idx[0] or date > idx[-1]:
                 continue
             findings.append(issue("action_not_session", "Action inside price history is absent from its session index",
@@ -140,8 +132,6 @@ def _filing_reference(examples, filings, embeddings, findings):
         if not np.array_equal(filing_tokens, usable.ntok.to_numpy()):
             findings.append(issue("filing_tokens_mismatch", "Source filing token counts differ from the embedding cache"))
         vectors = x[locations]
-        # Same mean-then-unit-normalize pooling as encoders.transforms.pool,
-        # without importing the model/encoder registry.
         pooled = np.stack([vectors[groups[i]].mean(axis=0) for i in positions])
         norms = np.linalg.norm(pooled, axis=1, keepdims=True)
         if (norms == 0).any() or not np.isfinite(norms).all():
@@ -154,7 +144,6 @@ def _filing_reference(examples, filings, embeddings, findings):
 
 
 def audit_arrays(examples, closes, arrays, config, *, filings=None, embeddings=None):
-    """Verify arrays.npz in complete pre-donor-filter cohort order."""
     findings = []
     if missing := sorted({"ticker", "origin"} - set(examples)):
         return [issue("array_cohort_schema", f"Missing cohort identity columns: {missing}")]

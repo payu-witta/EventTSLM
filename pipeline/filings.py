@@ -54,9 +54,6 @@ EXHIBIT_SELECTION_POLICY = "item_2_02_override_v1"
 
 
 def _current_attachment(section, match):
-    # Resolve only an attachment explicitly described as part of this filing.
-    # A bare exhibit number (including an incorporation from a prior filing)
-    # does not establish which accession supplied the document.
     boundaries = list(re.finditer(r"[.;!?]\s+(?=[A-Z])", section))
     start = max((b.end() for b in boundaries if b.end() <= match.start()), default=0)
     end = min((b.start() for b in boundaries if b.start() >= match.end()), default=len(section))
@@ -93,11 +90,9 @@ def earnings_exhibit_selection(docs, primary=None, primary_url=None):
             continue
         end = headings[i + 1].start() if i + 1 < len(headings) else len(text)
         section = re.split(r"\bSIGNATURES?\b", text[heading.end():end], maxsplit=1, flags=re.I)[0]
-        # An unfamiliar later item heading must not make its exhibits look like
-        # Item 2.02 attachments. A prose cross-reference to another item may
-        # conservatively shorten this section; fallback retains primary text.
+        # an unfamiliar item heading must still end the section
         section = re.split(r"\bItems?\s+(?!2\.02\b)\d\.\d\d\b", section, maxsplit=1, flags=re.I)[0]
-        # Do not treat an entry containing only a TOC page number as disclosure.
+        # a table of contents entry holds only a page number
         if re.search(r"[A-Za-z]", _MARKER.sub("", section)):
             sections.append(section)
     if len(sections) != 1:
@@ -112,25 +107,21 @@ def earnings_exhibit_selection(docs, primary=None, primary_url=None):
     if not refs:
         result["reason"] = "no_explicit_exhibit_references"
         return result
-    # Ranges are not a list of individually identified documents.
-    if any(re.match(r"\s*(?:through\b|to\b|[-–])\s*99", plain[m.end():], re.I) for m in matches):
+    if any(re.match(r"\s*(?:through\b|to\b|-)\s*99", plain[m.end():], re.I) for m in matches):
         result["reason"] = "ambiguous_exhibit_references"
         return result
     docs = list(dict.fromkeys(docs))
     selected = []
     for ref in refs:
         typed = [d for d in docs if _number(d[0]) == ref]
-        # Older filings sometimes call a sole EX-99.1 "Exhibit 99" in the
-        # body. A generic family reference resolves only when unique; a
-        # numbered reference never falls back to a different numbered exhibit.
+        # older filings call a sole EX-99.1 "Exhibit 99"
         if ref == "99" and not typed:
             typed = [d for d in docs if _number(d[0]) is not None]
         linked = []
         has_link = False
         for marker in _MARKER.findall(section):
             label, href = links[marker]
-            # SEC HTML commonly links just the number, leaving "Exhibit"
-            # outside the anchor. That link must still constrain provenance.
+            # sec html often links only the number
             linked_label = "Exhibit " + label if re.match(r"^99\b", label) else label
             if ref not in [_number(n) for m in _REFS.finditer(linked_label) for n in re.findall(r"99(?:\.\d+)?", m[1])]:
                 continue

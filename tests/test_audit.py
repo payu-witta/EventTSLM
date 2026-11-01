@@ -13,7 +13,6 @@ from pipeline.events import cal, check_causal, first_origin, load_events
 
 
 def events(available="2022-04-11 16:46:15", origin="2022-04-12"):
-    # SEC 0001193125-22-101751 was accepted after the April 11 close.
     return pd.DataFrame({"ticker": ["T"], "event_id": ["0001193125-22-101751"],
                          "available_at": pd.DatetimeIndex([available], tz="America/New_York"),
                          "origin": pd.to_datetime([origin])})

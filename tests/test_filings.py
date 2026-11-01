@@ -25,7 +25,6 @@ def index(docs=DOCS):
 
 
 def test_item_202_explicit_reference_beats_exhibit_order_and_other_items():
-    # A recast remains Item 2.02; an unrelated completion release is Item 7.01.
     body = "Historical segment information is attached as Exhibit 99.2." + NEXT + "Our transaction announcement is Exhibit 99.1."
     result = selection(body)
     assert result["documents"] == [("EX-99.2", "/two.htm")]

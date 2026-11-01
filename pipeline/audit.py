@@ -1,9 +1,3 @@
-"""Read-only checks on source data, before loaders deduplicate or drop rows.
-
-Warnings flag records for investigation; a large return or a corporate action is
-not by itself proof of leakage. This module never repairs or rewrites prices.
-"""
-
 import re
 
 import numpy as np
@@ -94,7 +88,6 @@ def audit_prices(closes, jump_threshold=0.30):
     missing = int(np.isnan(values).sum())
     if missing:
         findings.append(issue("missing_prices", f"{missing} missing prices; affected windows must be excluded", "warning"))
-    # Never bridge a missing session or forward fill when measuring a jump.
     returns = closes.pct_change(fill_method=None).to_numpy(float)
     for row, col in zip(*np.where(np.isfinite(returns) & (np.abs(returns) >= jump_threshold))):
         findings.append(issue("large_price_move", "Review raw prices and corporate actions; not proof of leakage",
@@ -104,7 +97,6 @@ def audit_prices(closes, jump_threshold=0.30):
 
 
 def audit_actions(raw):
-    """Inspect the fetch_prices raw schema; adjusted prices can hide action jumps."""
     missing = sorted({"date", "ticker", "splits"} - set(raw))
     if missing:
         return [issue("raw_price_schema", f"Missing columns: {missing}")]
@@ -120,7 +112,6 @@ def audit_actions(raw):
 
 
 def audit_sec_indexes(events, raw_dir):
-    """Compare event metadata to the cached EDGAR index, without network access."""
     required = {"accession", "available_at", "accepted_at"}
     if missing := sorted(required - set(events)):
         return [issue("sec_schema", f"Missing columns: {missing}")]
@@ -164,7 +155,6 @@ def audit_sec_indexes(events, raw_dir):
 
 
 def audit_cohort(examples, closes, config):
-    """Check exported cohort splits, price windows and all stored donor draws."""
     from pipeline.earnings import assign_splits, check_label_gaps, donor_candidates, price_windows
 
     findings = []
@@ -191,7 +181,7 @@ def audit_cohort(examples, closes, config):
         actual_closes = pd.DatetimeIndex(cal.closes.loc[pd.DatetimeIndex(examples.origin)])
         if not aware_times(examples.close, "close").equals(actual_closes):
             findings.append(issue("cohort_close", "Stored close disagrees with NYSE close"))
-            return findings  # untrusted closes cannot establish donor causality
+            return findings
         candidates = donor_candidates(examples, config["donor_days"])
         counts = np.array([len(c) for c in candidates])
         if (examples.candidates.to_numpy() != counts).any():
