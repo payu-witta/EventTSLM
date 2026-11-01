@@ -63,3 +63,11 @@ Outputs go to `runs/` and data to `data/`, both gitignored. `run_continued.py` l
 | text encoder | BAAI/bge-small-en-v1.5 | MIT |
 
 Exact revisions are pinned in `configs/`.
+
+Alternative encoders are loaded through sentence-transformers:
+
+`configs/xattn_finbert.yaml`
+- mean of the last-layer token states, with no normalize layer
+
+`configs/xattn_finlang.yaml`
+- CLS vector with a normalize layer
