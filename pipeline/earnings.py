@@ -7,8 +7,6 @@ from pipeline.events import cal
 
 
 def is_earnings(ev):
-    # An Item 2.02 cohort proxy, not a semantic classifier for new quarterly
-    # earnings: historical recasts and other financial disclosures can qualify.
     items = ev["items"].fillna("").str.split(",").map(lambda values: "2.02" in {v.strip() for v in values})
     return (ev["event_type"] == "8-K") & items
 

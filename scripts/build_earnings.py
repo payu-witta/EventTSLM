@@ -27,7 +27,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--config", default=str(root / "configs" / "pilot_continued.yaml"))
 ap.add_argument("--out", default=str(root / "runs" / "pilot_continued"))
 ap.add_argument("--device", default="cpu")
-ap.add_argument("--offline", action="store_true", help="never fetch; an uncached exhibit falls back to the primary document")
+ap.add_argument("--offline", action="store_true", help="never fetch; an uncached exhibit is skipped")
 args = ap.parse_args()
 
 cfg = yaml.safe_load(open(args.config))
@@ -87,11 +87,11 @@ for r in f.itertuples():
     resolved = earnings_text((d / "index.htm").read_bytes(), primary, r.url, read_exhibit, cfg["min_chars"])
     selection = resolved["selection"]
     selected = selection["documents"]
-    kind = ";".join(k for k, _ in selected) or None
+    kind = resolved["kind"]
     text, source = resolved["text"], resolved["source"]
     h = sha(text)
     texts[h] = text
-    rows.append({"ticker": r.ticker, "accession": r.accession, "event_id": r.event_id, "accepted_at": r.accepted_at, "available_at": r.available_at, "origin": r.origin, "items": r.items, "exhibit_kind": kind, "added": any(not re.fullmatch(r"EX-99\.0?1", k) for k, _ in selected), "fetched": bool(fetched_paths), "exhibit_chars": resolved["exhibit_chars"], "source": source, "chars": len(text), "sha": h,
+    rows.append({"ticker": r.ticker, "accession": r.accession, "event_id": r.event_id, "accepted_at": r.accepted_at, "available_at": r.available_at, "origin": r.origin, "items": r.items, "exhibit_kind": kind, "added": kind is not None and not re.fullmatch(r"EX-99\.0?1", kind), "fetched": bool(fetched_paths), "exhibit_chars": resolved["exhibit_chars"], "source": source, "chars": len(text), "sha": h,
                  "selection_policy": selection["policy"], "selection_reason": selection["reason"],
                  "selection_references": ";".join(selection["references"]), "item_2_02_sha256": selection["section_sha256"],
                  "text_reason": resolved["text_reason"], "selected_exhibits": json.dumps(selected),

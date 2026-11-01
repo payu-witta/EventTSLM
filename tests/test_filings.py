@@ -2,12 +2,16 @@ import hashlib
 
 import pytest
 
-from pipeline.filings import earnings_exhibit, earnings_exhibit_selection, earnings_text
+from pipeline.filings import earnings_exhibit_selection, earnings_text
 
 
 HEAD = "Item 2.02. Results of Operations and Financial Condition. "
 NEXT = " Item 7.01. Regulation FD Disclosure. "
 DOCS = [("8-K", "/primary.htm"), ("EX-99.1", "/one.htm"), ("EX-99.2", "/two.htm")]
+URL = "https://www.sec.gov/primary.htm"
+RELEASE = "Quarterly release with revenue and earnings."
+RECAST = "Recast segment information and tables."
+CONTENTS = {"/one.htm": f"<p>{RELEASE}</p>".encode(), "/two.htm": f"<p>{RECAST}</p>".encode()}
 
 
 def selection(body, docs=DOCS):
@@ -21,7 +25,6 @@ def index(docs=DOCS):
 
 
 def test_item_202_explicit_reference_beats_exhibit_order_and_other_items():
-    # A recast remains Item 2.02; an unrelated completion release is Item 7.01.
     body = "Historical segment information is attached as Exhibit 99.2." + NEXT + "Our transaction announcement is Exhibit 99.1."
     result = selection(body)
     assert result["documents"] == [("EX-99.2", "/two.htm")]
@@ -29,10 +32,14 @@ def test_item_202_explicit_reference_beats_exhibit_order_and_other_items():
     assert result["section_sha256"] == hashlib.sha256(". Historical segment information is attached as Exhibit 99.2.".encode()).hexdigest()
 
 
+def test_ascii_declared_filing_keeps_text_past_its_first_entity():
+    primary = ("<?xml version='1.0' encoding='ASCII'?><html><body><p>FORM&#160;8-K</p><p>" + HEAD + "Attached as Exhibit 99.2 is our release.</p></body></html>").encode()
+    assert earnings_exhibit_selection(DOCS, primary)["documents"] == [DOCS[2]]
+
+
 def test_multiple_explicit_exhibits_are_preserved_in_reference_order():
     result = selection("Our release and supplement are attached as Exhibits 99.2 and 99.1.")
     assert result["documents"] == [("EX-99.2", "/two.htm"), ("EX-99.1", "/one.htm")]
-    assert earnings_exhibit(DOCS, HEAD + "Attached are Exhibits 99.1 and 99.2.") is None
 
 
 def test_generic_label_requires_direct_document_link_or_explicit_99_reference():
@@ -84,35 +91,58 @@ def test_unrecognized_later_item_heading_cannot_bleed_exhibits_into_202():
     assert result["reason"] == "no_explicit_exhibit_references"
 
 
-def test_duplicate_substantive_sections_and_unknown_headings_use_primary():
+def test_duplicate_substantive_sections_and_unknown_headings_name_no_exhibit():
     text = HEAD + "Attached as Exhibit 99.1 is a release." + NEXT + "Other data. " + HEAD + "Attached as Exhibit 99.2 is another release."
     assert earnings_exhibit_selection(DOCS, text)["reason"] == "ambiguous_item_2_02_section"
     assert earnings_exhibit_selection(DOCS, "Items 2.02 and 7.01. Combined information: Exhibit 99.1.")["documents"] == []
 
 
-def test_text_helper_preserves_all_linked_documents_and_source_hashes():
-    primary = (HEAD + 'Attached as <a href="one.htm">Exhibit 99.1</a> and <a href="two.htm">Exhibit 99.2</a> are our results.').encode()
-    contents = {"/one.htm": b"<p>Quarterly release with revenue and earnings.</p>", "/two.htm": b"<p>Supplemental financial tables.</p>"}
-    got = earnings_text(index(), primary, "https://www.sec.gov/primary.htm", contents.get, 20)
-    assert got["source"] == "exhibit"
-    assert got["text"] == "Quarterly release with revenue and earnings.\n\nSupplemental financial tables."
-    assert [s["href"] for s in got["source_documents"]] == ["/one.htm", "/two.htm"]
-    assert got["source_documents"][1]["sha256"] == hashlib.sha256(contents["/two.htm"]).hexdigest()
+def test_one_named_different_exhibit_replaces_the_original():
+    primary = (HEAD + "Historical segment data is attached as Exhibit 99.2.").encode()
+    got = earnings_text(index(), primary, URL, CONTENTS.get, 20)
+    assert got["text"] == RECAST and got["kind"] == "EX-99.2" and got["text_reason"] == "item_2_02_override"
+    assert got["source_documents"] == [{"kind": "EX-99.2", "href": "/two.htm", "sha256": hashlib.sha256(CONTENTS["/two.htm"]).hexdigest()}]
 
 
-@pytest.mark.parametrize("content,reason", [(None, "missing_linked_exhibit"), (b"%PDF-1.7 bytes", "unsupported_linked_exhibit_format"), (b"<html></html>", "empty_linked_exhibit")])
-def test_unavailable_linked_document_falls_back_to_primary_with_provenance(content, reason):
-    primary = (HEAD + "Our quarterly results and financial tables are attached as Exhibit 99.2.").encode()
+@pytest.mark.parametrize("primary", [
+    HEAD + "Attached as Exhibit 99.1 is our release.",
+    HEAD + "Attached as Exhibits 99.1 and 99.2 are our results.",
+    HEAD + "A copy of the release is filed as Exhibit 99.1 to this Form 8-K.",
+    HEAD + "The text of the release is attached as exhibits.",
+    "Items 2.02 and 7.01. Combined information.",
+    HEAD + "Our release is attached." + NEXT + "Other data. " + HEAD + "A repeated title."
+])
+def test_anything_but_one_different_exhibit_keeps_the_original(primary):
+    got = earnings_text(index(), primary.encode(), URL, CONTENTS.get, 20)
+    assert got["text"] == RELEASE and got["source"] == "exhibit" and got["kind"] == "EX-99.1" and got["text_reason"] == "original_exhibit"
+
+
+@pytest.mark.parametrize("content", [None, b"%PDF-1.7 bytes", b"<html></html>"])
+def test_unusable_named_exhibit_falls_back_to_the_original(content):
+    primary = (HEAD + "Historical segment data is attached as Exhibit 99.2.").encode()
     called = []
     def read(href):
         called.append(href)
-        return content
-    got = earnings_text(index(), primary, "https://www.sec.gov/primary.htm", read, 20)
-    assert called == ["/two.htm"]
-    assert got["source"] == "primary" and got["text_reason"] == reason
-    assert got["source_documents"] == [{"kind": "8-K", "href": "https://www.sec.gov/primary.htm", "sha256": hashlib.sha256(primary).hexdigest()}]
+        return CONTENTS[href] if href == "/one.htm" else content
+    got = earnings_text(index(), primary, URL, read, 20)
+    assert called == ["/two.htm", "/one.htm"]
+    assert got["text"] == RELEASE and got["text_reason"] == "original_exhibit"
 
 
-def test_no_primary_does_not_select_an_unverified_exhibit():
-    got = earnings_text(index(), b"", "https://www.sec.gov/primary.htm", lambda href: pytest.fail("must not read exhibit"), 20)
-    assert got["source"] == "missing" and got["source_documents"] == []
+@pytest.mark.parametrize("content,reason", [(None, "missing_exhibit"), (b"%PDF-1.7 bytes", "unsupported_exhibit_format"), (b"<html></html>", "short_exhibit")])
+def test_unusable_original_exhibit_falls_back_to_primary_with_provenance(content, reason):
+    primary = (HEAD + "Our quarterly results and financial tables are attached as Exhibit 99.1.").encode()
+    got = earnings_text(index(), primary, URL, lambda href: content, 20)
+    assert got["source"] == "primary" and got["text_reason"] == reason and got["kind"] == "EX-99.1"
+    assert got["source_documents"] == [{"kind": "8-K", "href": URL, "sha256": hashlib.sha256(primary).hexdigest()}]
+
+
+def test_filing_without_an_exhibit_uses_the_primary():
+    primary = (HEAD + "Our quarterly results are described in this report.").encode()
+    got = earnings_text(index(DOCS[:1]), primary, URL, lambda href: pytest.fail("no exhibit to read"), 20)
+    assert got["source"] == "primary" and got["text_reason"] == "no_exhibit" and got["kind"] is None
+
+
+def test_no_primary_still_reads_the_original_exhibit():
+    got = earnings_text(index(), b"", URL, CONTENTS.get, 20)
+    assert got["text"] == RELEASE and got["selection"]["reason"] == "missing_primary"

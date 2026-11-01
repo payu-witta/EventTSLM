@@ -1,5 +1,3 @@
-"""Audit local datasets without loading models, scoring splits or changing data."""
-
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -19,7 +17,7 @@ from pipeline.audit_artifacts import audit_action_windows, audit_arrays
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description="audit local datasets without loading models, scoring splits or changing data")
     ap.add_argument("--prices", type=Path)
     ap.add_argument("--events", type=Path)
     ap.add_argument("--raw-prices", type=Path, help="fetch_prices raw.parquet, including corporate actions")

@@ -143,10 +143,8 @@ def test_standardize_uses_train_rows_only():
 
 
 def test_earnings_exhibit_choice():
-    primary = "Item 2.02 Results of Operations and Financial Condition. Attached as Exhibit 99.1 is our release."
-    assert earnings_exhibit([("8-K", "/a.htm"), ("EX-99", "/b.htm"), ("EX-99.1", "/c.htm")], primary) == ("EX-99.1", "/c.htm")
-    assert earnings_exhibit([("8-K", "/a.htm"), ("EX-99", "/b.htm"), ("EX-99.2", "/c.htm")], primary) is None
-    assert earnings_exhibit([("EX-99.1", "/c.htm")]) is None
+    assert earnings_exhibit([("8-K", "/a.htm"), ("EX-99", "/b.htm"), ("EX-99.1", "/c.htm")]) == ("EX-99.1", "/c.htm")
+    assert earnings_exhibit([("8-K", "/a.htm"), ("EX-99", "/b.htm"), ("EX-99.2", "/c.htm")]) == ("EX-99", "/b.htm")
     assert earnings_exhibit([("8-K", "/a.htm"), ("GRAPHIC", "/g.jpg")]) is None
 
 

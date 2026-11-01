@@ -28,9 +28,6 @@ def documents(index_html):
     return rows
 
 
-# Match heading titles as well as numbers: a prose reference to "Item 2.02"
-# must not start or end a section. Unsupported/combined headings fall back to
-# the primary filing; selecting an exhibit by its sequence number is unsafe.
 _TITLES = {
     "1.01": "Entry into a Material Definitive Agreement", "1.02": "Termination of a Material Definitive Agreement",
     "1.03": "Bankruptcy or Receivership", "1.04": "Mine Safety", "1.05": "Material Cybersecurity Incidents",
@@ -53,13 +50,10 @@ _HEADINGS = re.compile(r"\bItem\s+(?:" + "|".join(
     for number, title in _TITLES.items()) + r")\b", re.I)
 _REFS = re.compile(r"\bExhibits?\s+(?:No\.?\s*)?(99(?:\.\d+)?(?:\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)(?:Exhibit\s+)?99(?:\.\d+)?)*)\b(?!\d|\.\d)", re.I)
 _MARKER = re.compile(r"SECEXHIBITLINK\d+END")
-EXHIBIT_SELECTION_POLICY = "item_2_02_references_v1"
+EXHIBIT_SELECTION_POLICY = "item_2_02_override_v1"
 
 
 def _current_attachment(section, match):
-    # Resolve only an attachment explicitly described as part of this filing.
-    # A bare exhibit number (including an incorporation from a prior filing)
-    # does not establish which accession supplied the document.
     boundaries = list(re.finditer(r"[.;!?]\s+(?=[A-Z])", section))
     start = max((b.end() for b in boundaries if b.end() <= match.start()), default=0)
     end = min((b.start() for b in boundaries if b.start() >= match.end()), default=len(section))
@@ -78,13 +72,6 @@ def _number(value):
 
 
 def earnings_exhibit_selection(docs, primary=None, primary_url=None):
-    """Select current-filing exhibits explicitly referenced by Item 2.02.
-
-    This establishes document provenance, not whether financial information is
-    a new quarterly earnings release. Recasts and other Item 2.02 disclosures
-    remain eligible. Ambiguity returns no documents, so callers use the primary
-    filing. Generic EX-99 labels can be resolved by an explicit document link.
-    """
     result = {"policy": EXHIBIT_SELECTION_POLICY, "reason": "missing_primary",
               "references": [], "documents": [], "section_sha256": None}
     if not primary:
@@ -95,7 +82,7 @@ def earnings_exhibit_selection(docs, primary=None, primary_url=None):
         marker = f"SECEXHIBITLINK{i}END"
         links[marker] = (link.get_text(" ", strip=True), link["href"])
         link.insert_after(" " + marker + " ")
-    text = text_of(str(soup).encode())
+    text = text_of(str(soup).encode("ascii", "xmlcharrefreplace"))
     headings = list(_HEADINGS.finditer(text))
     sections = []
     for i, heading in enumerate(headings):
@@ -103,11 +90,9 @@ def earnings_exhibit_selection(docs, primary=None, primary_url=None):
             continue
         end = headings[i + 1].start() if i + 1 < len(headings) else len(text)
         section = re.split(r"\bSIGNATURES?\b", text[heading.end():end], maxsplit=1, flags=re.I)[0]
-        # An unfamiliar later item heading must not make its exhibits look like
-        # Item 2.02 attachments. A prose cross-reference to another item may
-        # conservatively shorten this section; fallback retains primary text.
+        # an unfamiliar item heading must still end the section
         section = re.split(r"\bItems?\s+(?!2\.02\b)\d\.\d\d\b", section, maxsplit=1, flags=re.I)[0]
-        # Do not treat an entry containing only a TOC page number as disclosure.
+        # a table of contents entry holds only a page number
         if re.search(r"[A-Za-z]", _MARKER.sub("", section)):
             sections.append(section)
     if len(sections) != 1:
@@ -122,25 +107,21 @@ def earnings_exhibit_selection(docs, primary=None, primary_url=None):
     if not refs:
         result["reason"] = "no_explicit_exhibit_references"
         return result
-    # Ranges are not a list of individually identified documents.
-    if any(re.match(r"\s*(?:through\b|to\b|[-–])\s*99", plain[m.end():], re.I) for m in matches):
+    if any(re.match(r"\s*(?:through\b|to\b|-)\s*99", plain[m.end():], re.I) for m in matches):
         result["reason"] = "ambiguous_exhibit_references"
         return result
     docs = list(dict.fromkeys(docs))
     selected = []
     for ref in refs:
         typed = [d for d in docs if _number(d[0]) == ref]
-        # Older filings sometimes call a sole EX-99.1 "Exhibit 99" in the
-        # body. A generic family reference resolves only when unique; a
-        # numbered reference never falls back to a different numbered exhibit.
+        # older filings call a sole EX-99.1 "Exhibit 99"
         if ref == "99" and not typed:
             typed = [d for d in docs if _number(d[0]) is not None]
         linked = []
         has_link = False
         for marker in _MARKER.findall(section):
             label, href = links[marker]
-            # SEC HTML commonly links just the number, leaving "Exhibit"
-            # outside the anchor. That link must still constrain provenance.
+            # sec html often links only the number
             linked_label = "Exhibit " + label if re.match(r"^99\b", label) else label
             if ref not in [_number(n) for m in _REFS.finditer(linked_label) for n in re.findall(r"99(?:\.\d+)?", m[1])]:
                 continue
@@ -165,48 +146,47 @@ def earnings_exhibit_selection(docs, primary=None, primary_url=None):
     return result
 
 
-def earnings_exhibit(docs, primary=None, primary_url=None):
-    """Compatibility helper for callers that can consume exactly one exhibit."""
-    selected = earnings_exhibit_selection(docs, primary, primary_url)["documents"]
-    return selected[0] if len(selected) == 1 else None
+def earnings_exhibit(docs):
+    for kind, href in docs:
+        if re.fullmatch(r"EX-99\.0?1", kind):
+            return kind, href
+    # PFE, HON, NEE and VZ label the release EX-99
+    for kind, href in docs:
+        if kind.startswith("EX-99"):
+            return kind, href
+    return None
 
 
 def earnings_text(index_html, primary, primary_url, read_exhibit, min_chars):
-    """Resolve text and auditable source hashes; read_exhibit(href) returns bytes.
-
-    All explicitly referenced exhibits must be readable. A missing/unsupported
-    document falls back to the primary, not a different exhibit. This helper has
-    no network or filesystem effects; the builder supplies its cache reader.
-    """
-    selection = earnings_exhibit_selection(documents(index_html), primary, primary_url)
-    primary = primary or b""
-    primary_text = clean(text_of(primary), primary=True) if primary else ""
-    parts, sources = [], []
-    fallback = selection["reason"]
-    for kind, href in selection["documents"]:
+    docs = documents(index_html)
+    selection = earnings_exhibit_selection(docs, primary, primary_url)
+    original = earnings_exhibit(docs)
+    named = selection["documents"]
+    tries = [named[0]] if len(named) == 1 and named[0] != original else []
+    tries += [original] if original else []
+    fallback, kind, chars = "no_exhibit", None, 0
+    for doc in tries:
+        kind, href = doc
         content = read_exhibit(href)
         if not content:
-            fallback = "missing_linked_exhibit"
-            break
+            fallback = "missing_exhibit"
+            continue
         if urlparse(href).path.lower().endswith(".pdf") or content.startswith(b"%PDF"):
-            fallback = "unsupported_linked_exhibit_format"
-            break
+            fallback = "unsupported_exhibit_format"
+            continue
         text = clean(text_of(content))
-        if not text:
-            fallback = "empty_linked_exhibit"
-            break
-        parts.append(text)
-        sources.append({"kind": kind, "href": href, "sha256": hashlib.sha256(content).hexdigest()})
-    exhibit_text = "\n\n".join(parts)
-    if selection["documents"] and len(parts) == len(selection["documents"]):
-        if len(exhibit_text) >= min_chars:
-            return {"text": exhibit_text, "source": "exhibit", "source_documents": sources,
-                    "selection": selection, "text_reason": "linked_exhibits", "exhibit_chars": len(exhibit_text)}
-        fallback = "short_linked_exhibits"
-    source = "primary" if len(primary_text) >= min_chars else "missing"
+        chars = len(text)
+        if chars >= min_chars:
+            sources = [{"kind": kind, "href": href, "sha256": hashlib.sha256(content).hexdigest()}]
+            return {"text": text, "source": "exhibit", "source_documents": sources, "selection": selection, "kind": kind,
+                    "text_reason": "original_exhibit" if doc == original else "item_2_02_override", "exhibit_chars": chars}
+        fallback = "short_exhibit"
+    primary = primary or b""
+    text = clean(text_of(primary), primary=True) if primary else ""
+    source = "primary" if len(text) >= min_chars else "missing"
     sources = [{"kind": "8-K", "href": primary_url, "sha256": hashlib.sha256(primary).hexdigest()}] if source == "primary" else []
-    return {"text": primary_text, "source": source, "source_documents": sources,
-            "selection": selection, "text_reason": fallback, "exhibit_chars": len(exhibit_text)}
+    return {"text": text, "source": source, "source_documents": sources, "selection": selection, "kind": kind,
+            "text_reason": fallback, "exhibit_chars": chars}
 
 
 def clean(text, primary=False):
