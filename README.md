@@ -62,4 +62,12 @@ Outputs go to `runs/` and data to `data/`, both gitignored. `run_continued.py` l
 | Timestral | mistralai/Timestral-28M and -5M | Apache 2.0 code, modified MIT weights with a revenue clause |
 | text encoder | BAAI/bge-small-en-v1.5 | MIT |
 
+Alternative encoders are loaded through sentence-transformers:
+
+`configs/xattn_finbert.yaml`
+- mean of the last-layer token states, with no normalize layer
+
+`configs/xattn_finlang.yaml`
+- CLS vector with a normalize layer
+
 Exact revisions are pinned in `configs/`.
