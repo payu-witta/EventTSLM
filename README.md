@@ -74,14 +74,6 @@ Exact revisions are pinned in `configs/`.
 
 ## Leakage audit
 
-Run `python scripts/audit_data.py --help` for read-only event, SEC timestamp,
-price, donor and cohort checks. Supply the cohort arrays and embedding cache to
-check saved tensors against their sources; supplying raw prices also identifies
-context and label windows that cross corporate actions. The report lists which
-checks ran and distinguishes errors from review warnings.
+Run `python scripts/audit_data.py --help` for read-only event, SEC timestamp, price, donor and cohort checks. Supply the cohort arrays and embedding cache to check saved tensors against their sources. Supply raw prices to list context and label windows that cross corporate actions. The report lists which checks ran and separates errors from review warnings.
 
-Earnings text now follows explicit current-filing exhibit references in Item
-2.02, with source hashes and fallback reasons recorded in the cohort. See [the
-T/HON audit report](docs/leakage_audit.md) for evidence, validation, commands and
-remaining limits, and [the HON trace](docs/hon_event_trace.md) for the exhibit
-selection fix.
+Earnings text uses EX-99.1, else the first exhibit 99. Item 2.02 overrides that choice only by naming one different readable exhibit, and the primary document is the last resort. New cohorts record source hashes and selection reasons.
