@@ -29,6 +29,11 @@ def test_item_202_explicit_reference_beats_exhibit_order_and_other_items():
     assert result["section_sha256"] == hashlib.sha256(". Historical segment information is attached as Exhibit 99.2.".encode()).hexdigest()
 
 
+def test_ascii_declared_filing_keeps_text_past_its_first_entity():
+    primary = ("<?xml version='1.0' encoding='ASCII'?><html><body><p>FORM&#160;8-K</p><p>" + HEAD + "Attached as Exhibit 99.2 is our release.</p></body></html>").encode()
+    assert earnings_exhibit_selection(DOCS, primary)["documents"] == [DOCS[2]]
+
+
 def test_multiple_explicit_exhibits_are_preserved_in_reference_order():
     result = selection("Our release and supplement are attached as Exhibits 99.2 and 99.1.")
     assert result["documents"] == [("EX-99.2", "/two.htm"), ("EX-99.1", "/one.htm")]

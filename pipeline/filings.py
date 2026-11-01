@@ -95,7 +95,7 @@ def earnings_exhibit_selection(docs, primary=None, primary_url=None):
         marker = f"SECEXHIBITLINK{i}END"
         links[marker] = (link.get_text(" ", strip=True), link["href"])
         link.insert_after(" " + marker + " ")
-    text = text_of(str(soup).encode())
+    text = text_of(str(soup).encode("ascii", "xmlcharrefreplace"))
     headings = list(_HEADINGS.finditer(text))
     sections = []
     for i, heading in enumerate(headings):
