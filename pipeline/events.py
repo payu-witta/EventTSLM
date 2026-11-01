@@ -5,9 +5,16 @@ import exchange_calendars as xc
 cal = xc.get_calendar("XNYS")
 
 
+def aware_times(values, name):
+    times = pd.DatetimeIndex(values)
+    if times.tz is None or times.isna().any():
+        raise ValueError(f"{name} must contain non-null timezone-aware timestamps")
+    return times.tz_convert("UTC").as_unit("ns")
+
+
 def first_origin(avail):
     closes = cal.closes
-    i = closes.searchsorted(pd.DatetimeIndex(avail).as_unit("ns"), side="left")
+    i = closes.searchsorted(aware_times(avail, "available_at"), side="left")
     ok = i < len(closes)
     out = np.full(len(i), np.datetime64("NaT", "ns"), "datetime64[ns]")
     out[ok] = closes.index.values[i[ok]]
@@ -16,12 +23,19 @@ def first_origin(avail):
 
 def load_events(path, tickers=None):
     df = pd.read_parquet(path)
-    a = pd.DatetimeIndex(df["available_at"])
-    if a.tz is None:
-        raise ValueError("available_at must be timezone aware")
-    df = df.assign(available_at=a.tz_convert("UTC").as_unit("ns"))
+    a = aware_times(df["available_at"], "available_at")
+    df = df.assign(available_at=a)
     if tickers is not None:
         df = df[df["ticker"].isin(tickers)]
+    if df[["ticker", "event_id"]].isna().any().any():
+        raise ValueError("ticker and event_id must not be null")
+    if "accepted_at" in df:
+        accepted = aware_times(df["accepted_at"], "accepted_at")
+        if (pd.DatetimeIndex(df["available_at"]) < accepted).any():
+            raise ValueError("available_at precedes SEC accepted_at")
+    duplicates = df[df["event_id"].duplicated(False)]
+    if duplicates.drop_duplicates().event_id.duplicated().any():
+        raise ValueError("conflicting rows share an event_id; audit before deduplication")
     df = df.drop_duplicates("event_id").sort_values(["available_at", "ticker", "event_id"]).reset_index(drop=True)
     df["origin"] = first_origin(df["available_at"])
     return df[df["origin"].notna()].reset_index(drop=True)
@@ -31,7 +45,7 @@ def check_causal(ev):
     i = cal.closes.index.get_indexer(pd.DatetimeIndex(ev["origin"]))
     if (i < 0).any():
         raise ValueError("origin is not a session")
-    late = pd.DatetimeIndex(ev["available_at"]) > pd.DatetimeIndex(cal.closes.iloc[i])
+    late = aware_times(ev["available_at"], "available_at") > pd.DatetimeIndex(cal.closes.iloc[i])
     if late.any():
         raise ValueError(f"{int(late.sum())} events are used at a session that closed before they were available")
 

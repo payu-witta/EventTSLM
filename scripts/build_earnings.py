@@ -21,7 +21,7 @@ from pipeline.data import load_closes
 from pipeline.earnings import aggregate, assign_splits, check_label_gaps, donor_candidates, draw_donors, is_earnings, metadata, price_windows, sha, utc
 from pipeline.events import check_causal, load_events
 from pipeline.eventtslm import build
-from pipeline.filings import clean, documents, earnings_exhibit, text_of
+from pipeline.filings import EXHIBIT_SELECTION_POLICY, earnings_text
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--config", default=str(root / "configs" / "pilot_continued.yaml"))
@@ -73,24 +73,30 @@ print(f"{len(f)} non-amended 8-K filings with Item 2.02 for {f.ticker.nunique()}
 rows, texts = [], {}
 for r in f.itertuples():
     d = raw / r.accession
-    exh = earnings_exhibit(documents((d / "index.htm").read_bytes()))
-    kind, text, source, fetched, ex_chars = None, "", "missing", False, 0
-    if exh:
-        kind, href = exh
+    primary_path = d / r.url.rsplit("/", 1)[1]
+    primary = primary_path.read_bytes() if primary_path.exists() else b""
+    fetched_paths = []
+
+    def read_exhibit(href):
         p = d / Path(href).name
         if not p.exists() and not args.offline:
-            fetched = fetch(f"https://www.sec.gov{href}", p)
-        if p.exists():
-            text = clean(text_of(p.read_bytes()))
-            ex_chars = len(text)
-            source = "exhibit"
-    if len(text) < cfg["min_chars"]:
-        p = d / r.url.rsplit("/", 1)[1]
-        text = clean(text_of(p.read_bytes()), primary=True) if p.exists() else ""
-        source = "primary" if len(text) >= cfg["min_chars"] else "missing"
+            if fetch(f"https://www.sec.gov{href}", p):
+                fetched_paths.append(str(p))
+        return p.read_bytes() if p.exists() else None
+
+    resolved = earnings_text((d / "index.htm").read_bytes(), primary, r.url, read_exhibit, cfg["min_chars"])
+    selection = resolved["selection"]
+    selected = selection["documents"]
+    kind = ";".join(k for k, _ in selected) or None
+    text, source = resolved["text"], resolved["source"]
     h = sha(text)
     texts[h] = text
-    rows.append({"ticker": r.ticker, "accession": r.accession, "event_id": r.event_id, "accepted_at": r.accepted_at, "available_at": r.available_at, "origin": r.origin, "items": r.items, "exhibit_kind": kind, "added": kind is not None and not re.fullmatch(r"EX-99\.0?1", kind), "fetched": fetched, "exhibit_chars": ex_chars, "source": source, "chars": len(text), "sha": h})
+    rows.append({"ticker": r.ticker, "accession": r.accession, "event_id": r.event_id, "accepted_at": r.accepted_at, "available_at": r.available_at, "origin": r.origin, "items": r.items, "exhibit_kind": kind, "added": any(not re.fullmatch(r"EX-99\.0?1", k) for k, _ in selected), "fetched": bool(fetched_paths), "exhibit_chars": resolved["exhibit_chars"], "source": source, "chars": len(text), "sha": h,
+                 "selection_policy": selection["policy"], "selection_reason": selection["reason"],
+                 "selection_references": ";".join(selection["references"]), "item_2_02_sha256": selection["section_sha256"],
+                 "text_reason": resolved["text_reason"], "selected_exhibits": json.dumps(selected),
+                 "source_documents": json.dumps(resolved["source_documents"]),
+                 "primary_sha256": hashlib.sha256(primary).hexdigest() if primary else None})
 fl = pd.DataFrame(rows)
 fl["origin"] = pd.DatetimeIndex(fl["origin"]).as_unit("ns")
 print(f"sources: {fl.source.value_counts().to_dict()}, exhibit kinds: {fl.exhibit_kind.value_counts(dropna=False).to_dict()}, fetched {int(fl.fetched.sum())}")
@@ -157,6 +163,9 @@ co.to_parquet(out / "examples.parquet", index=False)
 final = co[co["has_donor"]]
 by = lambda d: {k: int(v) for k, v in d.items()}
 audit = {
+    "exhibit_selection_policy": EXHIBIT_SELECTION_POLICY,
+    "selection_reasons": by(fl["selection_reason"].value_counts()),
+    "text_reasons": by(fl["text_reason"].value_counts()),
     "filings": len(fl),
     "filing_sources": by(fl["source"].value_counts()),
     "exhibit_kinds": by(fl["exhibit_kind"].value_counts()),
