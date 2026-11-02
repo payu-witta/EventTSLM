@@ -1,0 +1,380 @@
+import numpy as np
+import pandas as pd
+import pytest
+from scipy.stats import spearmanr
+from pipeline.data import sessions
+from volrisk import harness as h
+
+TICKERS = ["ZZZ", "AAA", "MMM"]
+
+
+def sim_close(idx, tickers, seed=0):
+    rng = np.random.default_rng(seed)
+    n = len(idx)
+    out = {}
+    for t in tickers:
+        r = np.zeros(n)
+        s2 = 1.2
+        for i in range(1, n):
+            s2 = 0.05 + 0.08 * r[i - 1] ** 2 + 0.88 * s2
+            r[i] = np.sqrt(s2) * rng.standard_t(6) / np.sqrt(1.5)
+        out[t] = 100 * np.exp(np.cumsum(r) / 100)
+    return pd.DataFrame(out, index=idx)
+
+
+def toy_long(close, adj=None, seed=1):
+    rng = np.random.default_rng(seed)
+    adj = np.ones(len(close)) if adj is None else np.asarray(adj)
+    parts = []
+    for t in close.columns:
+        c = close[t].to_numpy()
+        o = np.r_[c[0], c[:-1]] * np.exp(rng.normal(0, 0.002, len(c)))
+        hi = np.maximum(o, c) * np.exp(np.abs(rng.normal(0, 0.005, len(c))))
+        lo = np.minimum(o, c) * np.exp(-np.abs(rng.normal(0, 0.005, len(c))))
+        parts.append(pd.DataFrame({"date": close.index.astype("datetime64[ms]"), "ticker": t, "open": o, "high": hi, "low": lo, "close": c, "adj_close": c * adj, "volume": rng.uniform(1e6, 2e6, len(c)), "dividends": 0.0, "splits": 0.0}))
+    return pd.concat(parts, ignore_index=True)
+
+
+def toy_wide(tmp_path, close, adj=None):
+    path = tmp_path / "raw.parquet"
+    toy_long(close, adj).to_parquet(path)
+    return h.load_wide(str(path))
+
+
+@pytest.fixture
+def close():
+    return sim_close(sessions("2020-06-01", "2022-03-31"), TICKERS)
+
+
+@pytest.fixture
+def wide(tmp_path, close):
+    return toy_wide(tmp_path, close)
+
+
+@pytest.fixture(scope="module")
+def big(tmp_path_factory):
+    idx = sessions("2015-01-02", "2018-12-31")
+    w = toy_wide(tmp_path_factory.mktemp("big"), sim_close(idx, ["AAA", "BBB"]))
+    panel = h.build_panel(w)
+    return w, panel
+
+
+@pytest.fixture(scope="module")
+def full(tmp_path_factory):
+    idx = sessions("2015-01-02", "2021-12-31")
+    w = toy_wide(tmp_path_factory.mktemp("full"), sim_close(idx, ["AAA", "BBB"], seed=3))
+    return w, h.build_panel(w)
+
+
+def test_load_wide_shape_and_adjusted_keys(wide, close):
+    assert sorted(wide) == sorted(["open", "high", "low", "close", "adj_close", "volume", "aopen", "ahigh", "alow", "aclose"])
+    for w in wide.values():
+        assert list(w.columns) == ["AAA", "MMM", "ZZZ"]
+        assert w.dtypes.eq("float64").all()
+        assert w.index.equals(sessions("2020-06-01", "2022-03-31"))
+    np.testing.assert_allclose(wide["aclose"].to_numpy(), close[["AAA", "MMM", "ZZZ"]].to_numpy())
+
+
+def test_load_wide_raises_on_missing_cell(tmp_path, close):
+    long = toy_long(close)
+    long = long.drop(long.index[40])
+    path = tmp_path / "raw.parquet"
+    long.to_parquet(path)
+    with pytest.raises(ValueError):
+        h.load_wide(str(path))
+
+
+def test_load_external_ffill_limit_and_missing_folder(tmp_path):
+    idx = sessions("2020-06-01", "2020-09-30")
+    for name, cols in [("vix", ["open", "high", "low", "close"]), ("gspc", ["open", "high", "low", "close", "volume"])]:
+        keep = idx.delete(list(range(10, 14)) + list(range(20, 23)))
+        df = pd.DataFrame({c: np.arange(len(keep), dtype=float) for c in cols}, index=keep)
+        df.index.name = "date"
+        df.reset_index().assign(date=lambda d: d["date"].astype("datetime64[ms]")).to_parquet(tmp_path / f"{name}.parquet")
+    ext = h.load_external(str(tmp_path), idx)
+    assert list(ext.columns) == ["vix_open", "vix_high", "vix_low", "vix_close", "spx_open", "spx_high", "spx_low", "spx_close"]
+    assert ext.index.equals(idx)
+    assert ext["vix_close"].iloc[10:13].notna().all()
+    assert np.isnan(ext["vix_close"].iloc[13])
+    assert ext["spx_close"].iloc[20:23].notna().all()
+    assert h.load_external(str(tmp_path / "nope")) is None
+
+
+def test_target_alignment(wide):
+    panel = h.build_panel(wide)
+    idx = wide["aclose"].index
+    n = len(idx)
+    r = np.log(wide["aclose"] / wide["aclose"].shift(1))
+    assert panel.index.names == ["date", "ticker"]
+    assert panel.index.is_monotonic_increasing
+    assert panel["pos"].min() == h.WARMUP and panel["pos"].max() == n - 6
+    assert panel.index.get_level_values("date").max() == idx[n - 6]
+    for t in ["AAA", "MMM", "ZZZ"]:
+        r2 = r[t].to_numpy() ** 2
+        s = r2[1]
+        ew = {1: s}
+        for i in range(2, n):
+            s = h.LAMBDA * s + (1 - h.LAMBDA) * r2[i]
+            ew[i] = s
+        for p in [h.WARMUP, 300, 400, n - 6]:
+            row = panel.loc[(idx[p], t)]
+            np.testing.assert_allclose(row["rv_fwd"], r2[p + 1 : p + 6].sum())
+            np.testing.assert_allclose(row["rv5"], r2[p - 4 : p + 1].sum())
+            np.testing.assert_allclose(row["rv22_5"], 5 / 22 * r2[p - 21 : p + 1].sum())
+            np.testing.assert_allclose(row["ewma5"], 5 * ew[p])
+            np.testing.assert_allclose(row["y"], np.log(r2[p + 1 : p + 6].sum() + h.EPS))
+            np.testing.assert_allclose(row["lrv1"], np.log(5 * r2[p] + h.EPS))
+            np.testing.assert_allclose(row["lrv5"], np.log(r2[p - 4 : p + 1].sum() + h.EPS))
+            np.testing.assert_allclose(row["lrv22"], np.log(5 / 22 * r2[p - 21 : p + 1].sum() + h.EPS))
+            assert row["tend"] == idx[p + 5]
+            assert row["pos"] == p
+    assert not panel.isna().any().any()
+
+
+def test_no_lookahead(tmp_path, close):
+    p = 330
+    base = h.build_panel(toy_wide(tmp_path, close))
+    feats = [c for c in base.columns if c not in ("rv_fwd", "y")]
+    after = close.copy()
+    after.iloc[p + 1 :] *= 1.1
+    pert = h.build_panel(toy_wide(tmp_path, after))
+    d = close.index[p]
+    for t in TICKERS:
+        assert pert.loc[(d, t), feats].equals(base.loc[(d, t), feats])
+        assert pert.loc[(d, t), "rv_fwd"] != base.loc[(d, t), "rv_fwd"]
+        assert pert.loc[(d, t), "y"] != base.loc[(d, t), "y"]
+    early = base.index.get_level_values("date") <= d
+    assert pert.loc[early, feats].equals(base.loc[early, feats])
+    at = close.copy()
+    at.iloc[p:] *= 1.1
+    pert = h.build_panel(toy_wide(tmp_path, at))
+    for t in TICKERS:
+        np.testing.assert_allclose(pert.loc[(d, t), "rv_fwd"], base.loc[(d, t), "rv_fwd"])
+        assert pert.loc[(d, t), "r"] != base.loc[(d, t), "r"]
+
+
+def test_adjusted_prices(tmp_path, close):
+    k = 320
+    adj = np.where(np.arange(len(close)) < k, 0.98, 1.0)
+    w = toy_wide(tmp_path, close, adj)
+    r = np.log(w["aclose"] / w["aclose"].shift(1))
+    raw = np.log(w["close"] / w["close"].shift(1))
+    other = np.ones(len(close), dtype=bool)
+    other[[0, k]] = False
+    np.testing.assert_allclose(r.to_numpy()[other], raw.to_numpy()[other], atol=1e-12)
+    np.testing.assert_allclose(r.iloc[k].to_numpy(), raw.iloc[k].to_numpy() + np.log(1 / 0.98))
+    np.testing.assert_allclose(np.log(w["ahigh"] / w["alow"]).to_numpy(), np.log(w["high"] / w["low"]).to_numpy())
+    pk = (np.log(w["ahigh"] / w["alow"]) ** 2 / (4 * np.log(2))).to_numpy()
+    np.testing.assert_allclose(pk, (np.log(w["high"] / w["low"]) ** 2 / (4 * np.log(2))).to_numpy())
+    gap = np.log(w["aopen"] / w["aclose"].shift(1))
+    raw_gap = np.log(w["open"] / w["close"].shift(1))
+    np.testing.assert_allclose(gap.to_numpy()[other], raw_gap.to_numpy()[other], atol=1e-12)
+    f = w["adj_close"] / w["close"]
+    exp = np.log(w["open"].iloc[k] * f.iloc[k] / (w["close"].iloc[k - 1] * f.iloc[k - 1]))
+    np.testing.assert_allclose(gap.iloc[k].to_numpy(), exp.to_numpy())
+
+
+def test_folds(full):
+    w, panel = full
+    dev = h.dev_panel(panel)
+    fs = h.folds(dev)
+    assert [y for y, _, _ in fs] == h.FOLD_YEARS
+    dates = dev.index.get_level_values("date")
+    idx = w["aclose"].index
+    prev = None
+    for y, tr, va in fs:
+        first = idx[idx.searchsorted(pd.Timestamp(year=y, month=1, day=1))]
+        assert tr.any() and va.any()
+        assert (dev["tend"][tr] < first).all()
+        assert (dates[va].year == y).all()
+        assert dev["pos"][tr].max() == idx.get_loc(first) - 6
+        assert not (tr & va).any()
+        if prev is not None:
+            assert tr.sum() > prev.sum()
+            assert not (prev & ~tr).any()
+        prev = tr
+
+
+def test_inner_split(full):
+    w, panel = full
+    dev = h.dev_panel(panel)
+    idx = dev.index.get_level_values("date").unique().sort_values()
+    for y, tr, va in h.folds(dev, [2019, 2021]):
+        d = dev.index.get_level_values("date")[tr]
+        fit, tail = h.inner_split(d, idx)
+        assert not (fit & tail).any()
+        assert len(d[tail].unique()) == 252
+        assert d[tail].min() == d.unique().sort_values()[-252]
+        assert (dev["tend"][tr][fit] < d[tail].min()).all()
+        assert dev["pos"][tr][fit].max() == dev["pos"][tr][tail].min() - 6
+        assert fit.sum() + tail.sum() < tr.sum()
+
+
+def test_dev_filter_and_confirmation(wide):
+    panel = h.build_panel(wide)
+    dev = h.dev_panel(panel)
+    cut = pd.Timestamp(h.DEV_END)
+    assert panel["tend"].max() >= cut
+    assert (dev["tend"] < cut).all()
+    assert len(dev) == (panel["tend"] < cut).sum() < len(panel)
+    assert dev.index.get_level_values("date").max() == wide["aclose"].index[wide["aclose"].index.searchsorted(cut) - 6]
+    with pytest.raises(NotImplementedError):
+        h.confirmation_panel(panel)
+
+
+def test_folds_raise_on_empty(wide):
+    panel = h.build_panel(wide)
+    with pytest.raises(ValueError):
+        h.folds(panel, [2020])
+    with pytest.raises(ValueError):
+        h.folds(panel, [2030])
+
+
+def test_metric_values():
+    f = np.array([1e-3, 4e-4, 2e-3])
+    assert h.qlike(f - h.EPS, f) == pytest.approx(0, abs=1e-12)
+    assert h.qlike(2 * f - h.EPS, f) == pytest.approx(1 - np.log(2))
+    np.testing.assert_allclose(h.qlike_rows(2 * f - h.EPS, f), np.full(3, 1 - np.log(2)))
+    a = np.array([0.5, -1.0, 2.0])
+    b = np.array([0.0, 0.5, 1.0])
+    assert h.log_mse(np.exp(a) - h.EPS, np.exp(b)) == pytest.approx(np.mean((a - b) ** 2))
+    assert h.sqrt_mae(np.array([4.0, 9.0]), np.array([1.0, 16.0])) == pytest.approx(1.0)
+    d = np.repeat(pd.to_datetime(["2020-01-02", "2020-01-03"]), 3)
+    rv = np.array([1.0, 2.0, 3.0, 1.0, 2.0, 3.0])
+    f = np.array([10.0, 20.0, 30.0, 30.0, 20.0, 10.0])
+    assert h.date_spearman(d, rv, f) == pytest.approx(0.0)
+    assert h.date_spearman(d[:3], rv[:3], f[:3]) == pytest.approx(1.0)
+    assert h.date_spearman(d[3:], rv[3:], f[3:]) == pytest.approx(-1.0)
+
+
+def test_date_spearman_matches_scipy():
+    rng = np.random.default_rng(0)
+    d = np.repeat(pd.date_range("2020-01-01", periods=30), 8)
+    rv = rng.lognormal(size=len(d))
+    f = rv * rng.lognormal(0, 0.8, len(d))
+    exp = np.mean([spearmanr(rv[i : i + 8], f[i : i + 8])[0] for i in range(0, len(d), 8)])
+    assert h.date_spearman(d, rv, f) == pytest.approx(exp)
+
+
+def test_daily_mean():
+    d = pd.to_datetime(["2020-01-03", "2020-01-02", "2020-01-03", "2020-01-02"])
+    s = h.daily_mean(d, np.array([1.0, 2.0, 3.0, 4.0]))
+    assert s.index.name == "date"
+    assert list(s.index) == list(pd.to_datetime(["2020-01-02", "2020-01-03"]))
+    assert list(s.values) == [3.0, 2.0]
+
+
+def test_calibrate_recovers_lognormal_bias():
+    rng = np.random.default_rng(0)
+    g = np.exp(rng.normal(-8, 1, 200000))
+    s = 0.5
+    rv = g * np.exp(s * rng.normal(size=g.size)) - h.EPS
+    assert h.calibrate(rv, g) == pytest.approx(np.exp(0.5 * s**2), rel=0.01)
+
+
+def test_block_bootstrap():
+    rng = np.random.default_rng(0)
+    d = rng.normal(0.5, 1.0, 500)
+    lo, hi = h.block_bootstrap(d)
+    assert lo <= d.mean() <= hi
+    assert hi - lo < 0.5
+    assert h.block_bootstrap(d) == (lo, hi)
+    lo, hi = h.block_bootstrap(np.full(25, 0.3))
+    assert lo == pytest.approx(0.3) and hi == pytest.approx(0.3)
+    lo, hi = h.block_bootstrap(rng.normal(0, 1, 40), block=10, n=200)
+    assert lo <= hi
+
+
+def test_dm_test():
+    rng = np.random.default_rng(0)
+    t, p = h.dm_test(rng.normal(0, 1, 2000))
+    assert abs(t) < 3 and 0 <= p <= 1
+    t, p = h.dm_test(rng.normal(0.2, 1, 2000))
+    assert t > 5 and p < 1e-6
+    d = rng.normal(0.1, 1, 300)
+    e = d - d.mean()
+    n = len(d)
+    s = e @ e / n + 2 * sum((1 - j / 11) * (e[j:] @ e[:-j]) / n for j in range(1, 11))
+    t, _ = h.dm_test(d)
+    assert t == pytest.approx(d.mean() / np.sqrt(s / n))
+
+
+def test_compare_keys_and_signs():
+    rng = np.random.default_rng(0)
+    idx = sessions("2020-01-02", "2020-12-31")
+    d = np.repeat(idx, 5)
+    f_true = np.exp(rng.normal(-8, 0.5, len(d)))
+    rv = f_true * np.exp(rng.normal(0, 0.7, len(d)))
+    f_ref = f_true * np.exp(rng.normal(0, 0.6, len(d)))
+    out = h.compare(d, rv, f_true, f_ref)
+    assert sorted(out) == sorted(["qlike", "qlike_ref", "rel_pct", "log_mse", "spearman", "sqrt_mae", "lo", "hi", "lo_pct", "hi_pct", "dm_t", "dm_p"])
+    assert out["rel_pct"] == pytest.approx(100 * (out["qlike"] - out["qlike_ref"]) / out["qlike_ref"])
+    assert out["lo_pct"] == pytest.approx(100 * out["lo"] / out["qlike_ref"])
+    assert out["hi_pct"] == pytest.approx(100 * out["hi"] / out["qlike_ref"])
+    assert out["lo"] <= out["hi"] < 0
+    assert out["rel_pct"] < 0 and out["dm_t"] < 0 and out["dm_p"] < 0.05
+
+
+def test_simple_baselines_follow_panel(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    np.testing.assert_array_equal(h.bl_rv5(panel, va), panel["rv5"].to_numpy()[va])
+    np.testing.assert_array_equal(h.bl_rv22(panel, va), panel["rv22_5"].to_numpy()[va])
+    np.testing.assert_array_equal(h.bl_ewma(panel, va), panel["ewma5"].to_numpy()[va])
+
+
+def test_har_baselines(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    for fn in [h.bl_har_ticker, h.bl_har_pooled]:
+        f = fn(panel, tr, va)
+        assert f.shape == (va.sum(),) and f.dtype == np.float64
+        assert np.isfinite(f).all() and (f > 0).all()
+        assert 0.2 < np.median(f) / np.median(panel["rv_fwd"].to_numpy()[va]) < 5
+
+
+def test_har_pooled_ticker_intercepts(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    shifted = panel.copy()
+    shifted["y"] = shifted["y"] + np.where(panel.index.get_level_values("ticker") == "BBB", 1.0, 0.0)
+    a = h.bl_har_pooled(panel, tr, va)
+    b = h.bl_har_pooled(shifted, tr, va)
+    bbb = panel.index.get_level_values("ticker")[va] == "BBB"
+    ratio = b / a
+    np.testing.assert_allclose(ratio[bbb] / ratio[~bbb].mean(), np.e, rtol=1e-6)
+    np.testing.assert_allclose(ratio[~bbb], ratio[~bbb][0], rtol=1e-6)
+
+
+def test_garch_toy_aligned_and_causal(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    f = h.bl_garch(w, panel, tr, va)
+    assert f.shape == (va.sum(),)
+    assert np.isfinite(f).all() and (f > 0).all()
+    assert 0.2 < np.median(f) / np.median(panel["rv_fwd"].to_numpy()[va]) < 5
+    idx = w["aclose"].index
+    p = idx.get_loc(pd.Timestamp("2018-06-01"))
+    w2 = {k: v.copy() for k, v in w.items()}
+    w2["aclose"].iloc[p + 1 :] *= 1.5
+    f2 = h.bl_garch(w2, panel, tr, va)
+    dates = panel.index.get_level_values("date")[va]
+    before = np.asarray(dates <= idx[p])
+    np.testing.assert_allclose(f2[before], f[before], rtol=1e-9)
+    assert not np.allclose(f2[~before], f[~before])
+
+
+def test_lgb_har_runs(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    f = h.bl_lgb_har(panel, tr, va, rounds=30)
+    assert f.shape == (va.sum(),) and np.isfinite(f).all() and (f > 0).all()
+
+
+def test_run_baselines_columns(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    out = h.run_baselines(w, panel, tr, va)
+    assert list(out.columns) == ["rv5", "rv22", "ewma", "har_ticker", "har_pooled", "garch", "lgb_har"]
+    assert out.index.equals(panel.index[va])
+    assert np.isfinite(out.to_numpy()).all() and (out.to_numpy() > 0).all()
