@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -9,8 +10,8 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 
-CFG = "runs/volrisk/frozen/config.json"
-FILES = ["volrisk/harness.py", "volrisk/candidate.py", "scripts/run_vol.py", "scripts/score_confirmation.py", CFG, "data/prices/raw.parquet", "data/prices/holdout/raw.parquet", "data/prices/external/vix.parquet", "data/prices/external/gspc.parquet", "data/events/events.parquet", "data/events/holdout_events.parquet"]
+OTHER = ["pipeline/data.py", "scripts/run_vol.py", "scripts/freeze_candidate.py", "scripts/score_confirmation.py"]
+DATA = ["data/prices/raw.parquet", "data/prices/holdout/raw.parquet", "data/prices/external/vix.parquet", "data/prices/external/gspc.parquet", "data/events/events.parquet", "data/events/holdout_events.parquet"]
 BAD_MODELS = {"har_vix", "resid_lgb"}
 
 
@@ -22,28 +23,48 @@ def sha(path):
     return h.hexdigest()
 
 
-def git_head():
-    p = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True)
-    return p.stdout.strip() or "nogit"
+def git(*a):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", *a], cwd=root, capture_output=True, text=True, check=True, env=env).stdout.strip()
 
 
-def main(trial):
-    src = root / "runs" / "volrisk" / "trials" / trial / "config.json"
+def main(trial, secondaries):
+    names = [trial] + secondaries
     out = root / "runs" / "volrisk" / "frozen"
     if out.exists():
         sys.exit("frozen already exists")
-    cfg = json.loads(src.read_text())
-    if cfg["extras"]["ticker_id"] or cfg["model"] in BAD_MODELS:
-        sys.exit(f"{trial} uses ticker identity and cannot be frozen")
-    files = {f: sha(src if f == CFG else root / f) for f in FILES}
+    if len(set(names)) != len(names):
+        sys.exit("duplicate trial names")
+    if git("status", "--porcelain"):
+        sys.exit("dirty tree")
+    tracked = git("ls-files", "volrisk").split()
+    if not tracked:
+        sys.exit("no tracked files under volrisk")
+    cfg_rel = {n: f"runs/volrisk/frozen/config_{n}.json" for n in names}
+    srcs = {cfg_rel[n]: root / "runs" / "volrisk" / "trials" / n / "config.json" for n in names}
+    rels = tracked + OTHER + list(cfg_rel.values()) + DATA
+    paths = {f: srcs.get(f, root / f) for f in rels}
+    missing = [p.relative_to(root).as_posix() for p in paths.values() if not p.is_file()]
+    if missing:
+        sys.exit("missing inputs: " + ", ".join(missing))
+    for n in names:
+        cfg = json.loads(srcs[cfg_rel[n]].read_text())
+        if cfg["extras"]["ticker_id"] or cfg["model"] in BAD_MODELS:
+            sys.exit(f"{n} uses ticker identity and cannot be frozen")
+    files = {f: sha(p) for f, p in paths.items()}
     out.mkdir(parents=True)
-    shutil.copyfile(src, root / CFG)
-    meta = {"trial": trial, "head": git_head(), "utc": datetime.now(timezone.utc).isoformat(), "files": files}
+    for rel, src in srcs.items():
+        shutil.copyfile(src, root / rel)
+    meta = {"trial": trial, "secondaries": secondaries, "head": git("rev-parse", "HEAD"), "utc": datetime.now(timezone.utc).isoformat(), "files": files}
     (out / "hashes.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    print(f"froze {trial}")
+    print(f"froze {', '.join(names)}")
+    print(f"head={meta['head']}")
+    print(f"hashes_sha256={sha(out / 'hashes.json')}")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--trial", required=True)
-    main(ap.parse_args().trial)
+    ap.add_argument("--secondary", nargs="*", default=[])
+    args = ap.parse_args()
+    main(args.trial, args.secondary)

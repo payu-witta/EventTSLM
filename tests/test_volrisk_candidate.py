@@ -108,6 +108,37 @@ def test_features_ignore_data_after_origin(toy, events):
     assert not np.allclose(X[~before]["lrv1"], X2[~before]["lrv1"])
 
 
+@pytest.mark.filterwarnings("ignore:divide by zero")
+def test_non_finite_features_become_nan(toy, events):
+    wide, ext, panel = toy
+    z, f = 400, 500
+    w2 = {k: v.copy() for k, v in wide.items()}
+    w2["volume"].iloc[z:z + 5, 0] = 0.0
+    for k in ["aopen", "ahigh", "alow"]:
+        w2[k].iloc[f, 1] = w2["aclose"].iloc[f, 1]
+    X0 = candidate.features(wide, ext, panel, events)
+    X = candidate.features(w2, ext, panel, events)
+    idx = wide["aclose"].index
+    assert not np.isinf(X.to_numpy(float)).any()
+    assert X.isna().sum().sum() == 6
+    assert X0.isna().sum().sum() == 0
+    dates = X.index.get_level_values("date")
+    tk = X.index.get_level_values("ticker")
+    hit = np.asarray((tk == "AAA") & (dates >= idx[z]) & (dates <= idx[z + 4]))
+    assert X["lvol1_22"].isna().to_numpy().tolist() == hit.tolist()
+    assert X.index[X["lvol5_22"].isna().to_numpy()].tolist() == [(idx[z + 4], "AAA")]
+    assert_frame_equal(X[tk == "CCC"], X0[tk == "CCC"])
+    aaa = np.asarray(tk == "AAA")
+    keep = [c for c in X.columns if not c.startswith("lvol")]
+    assert_frame_equal(X.loc[aaa, keep], X0.loc[aaa, keep])
+    far = aaa & np.asarray((dates < idx[z]) | (dates >= idx[z + 26]))
+    assert_frame_equal(X[far], X0[far])
+    bbb = np.asarray(tk == "BBB")
+    assert_frame_equal(X[bbb & np.asarray(dates < idx[f])], X0[bbb & np.asarray(dates < idx[f])])
+    assert_frame_equal(X.loc[bbb, [c for c in X.columns if c.startswith("lvol")]], X0.loc[bbb, [c for c in X.columns if c.startswith("lvol")]])
+    assert np.isfinite(X.loc[bbb & np.asarray(dates == idx[f]), ["lpk1", "lgk5", "lrs5"]].to_numpy(float)).all()
+
+
 def test_since_er_counts_filing_day_and_ignores_future(toy, events):
     wide, ext, panel = toy
     X = candidate.features(wide, ext, panel, events)

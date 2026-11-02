@@ -42,6 +42,7 @@ EXTRAS = {
 }
 
 ALL = [c for g in (GROUPS, EXTRAS) for v in g.values() for c in v]
+FINITE = ["dow", "month", "span_days", "ticker_id", "since_er", "to_er_est", "er5_est"]
 
 
 def merge(cfg, overrides):
@@ -191,7 +192,10 @@ def features(wide, ext, panel, events_path="data/events/events.parquet", market_
     out["month"] = dates.month.to_numpy()
     out["span_days"] = (idx[rp + 5] - idx[rp + 1]).days.to_numpy() + 1
     out["ticker_id"] = pd.Index(sorted(cols)).get_indexer(tick)
-    return pd.DataFrame(out, index=panel.index)[ALL]
+    X = pd.DataFrame(out, index=panel.index)[ALL]
+    fl = [c for c in ALL if c not in FINITE]
+    X[fl] = X[fl].where(np.isfinite(X[fl]))
+    return X
 
 
 def need(X, names, model):
