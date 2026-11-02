@@ -97,7 +97,7 @@ def confirmation_enabled():
 def confirmation_panel(panel):
     if not confirmation_enabled():
         raise RuntimeError("confirmation reads are locked")
-    return panel[panel["tend"] >= pd.Timestamp(DEV_END)]
+    return panel[panel.index.get_level_values("date") >= pd.Timestamp(DEV_END)]
 
 
 def load_holdout(path="data/prices/holdout/raw.parquet"):

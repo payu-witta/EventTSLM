@@ -110,7 +110,7 @@ def to_er_est(idx, cols, tk, day):
     return pd.DataFrame(out, index=idx, columns=cols)
 
 
-def features(wide, ext, panel, events_path="data/events/events.parquet"):
+def features(wide, ext, panel, events_path="data/events/events.parquet", market_wide=None):
     idx = wide["aclose"].index
     cols = wide["aclose"].columns
     o, h, l, c = wide["aopen"], wide["ahigh"], wide["alow"], wide["aclose"]
@@ -119,7 +119,8 @@ def features(wide, ext, panel, events_path="data/events/events.parquet"):
     r4 = r**4
     g2 = np.log(o / c.shift(1)) ** 2
     vol = wide["volume"]
-    m = r.mean(axis=1)
+    rm = r if market_wide is None else harness.log_returns(market_wide).reindex(idx)
+    m = rm.mean(axis=1)
     vm = m.rolling(252).var()
     beta = r.rolling(252).cov(m).div(vm, axis=0)
     idio = r.rolling(252).var() - beta.pow(2).mul(vm, axis=0)
@@ -157,8 +158,8 @@ def features(wide, ext, panel, events_path="data/events/events.parquet"):
         "mkt_r1": m,
         "mkt_lrv5": l5(avg(m**2, 5)),
         "mkt_lrv22": l5(avg(m**2, 22)),
-        "disp1": r.std(axis=1),
-        "disp5": avg(r.std(axis=1), 5),
+        "disp1": rm.std(axis=1),
+        "disp5": avg(rm.std(axis=1), 5),
         "beta252": beta,
         "lidio252": l5(idio),
         "lvix": lvix,

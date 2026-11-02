@@ -226,10 +226,12 @@ def test_dev_filter_and_confirmation(wide, monkeypatch):
         h.confirmation_panel(panel)
     monkeypatch.setenv("VOLRISK_CONFIRMATION", "1")
     conf = h.confirmation_panel(panel)
-    assert (conf["tend"] >= cut).all()
-    assert len(conf) + len(dev) == len(panel)
+    assert (conf.index.get_level_values("date") >= cut).all()
+    assert conf.index.get_level_values("date").min() == wide["aclose"].index[wide["aclose"].index.searchsorted(cut)]
+    assert len(conf) + len(dev) == len(panel) - 5 * len(TICKERS)
     assert dev.index.intersection(conf.index).empty
-    assert dev.index.append(conf.index).sort_values().equals(panel.index)
+    gap = panel.index.difference(dev.index.append(conf.index))
+    assert (panel.loc[gap, "tend"] >= cut).all() and (gap.get_level_values("date") < cut).all()
 
 
 def test_load_holdout_guard(tmp_path, close, monkeypatch):
