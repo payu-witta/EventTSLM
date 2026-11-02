@@ -14,6 +14,7 @@ from volrisk import candidate, harness
 DEV = ["AAA", "BBB", "CCC"]
 HOLD = ["HHH", "III"]
 CFG = candidate.merge(candidate.CONFIG, {"params.min_data_in_leaf": 20, "params.num_threads": 2, "rounds": 30, "early_stop": 5})
+BASED = candidate.merge(CFG, {"loss": "gamma", "base": "har_pooled"})
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
@@ -222,23 +223,32 @@ def test_lock_is_written_before_any_computation(env, monkeypatch):
     assert e.value.code == "confirmation already read"
 
 
-def test_end_to_end_on_toy_universes(env, src, monkeypatch, capsys):
+@pytest.mark.parametrize("cfg", [CFG, BASED], ids=["plain", "har_pooled_base"])
+def test_end_to_end_on_toy_universes(env, src, monkeypatch, capsys, cfg):
     fz, sc, root = env
     shutil.copytree(src / "data", root / "data")
     (root / "scripts").mkdir()
     shutil.copy(SCRIPTS / "run_vol.py", root / "scripts" / "run_vol.py")
-    lay(fz, root, CFG)
+    lay(fz, root, cfg)
     fz.main("t1")
     authorize(root)
     calls = []
+    fits = []
     orig = candidate.features
 
     def stub(wide, ext, panel, events_path="data/events/events.parquet", market_wide=None):
         calls.append({"tickers": list(wide["aclose"].columns), "events": Path(events_path).name, "market": None if market_wide is None else list(market_wide["aclose"].columns)})
-        return orig(wide, ext, panel, events_path)
+        return orig(wide, ext, panel, events_path, market_wide=market_wide)
+
+    orig_fit = candidate.fit_predict
+
+    def spy(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None):
+        fits.append({"n_tr": len(X_tr), "n_va": len(X_va), "base_tr": base_tr, "base_va": base_va})
+        return orig_fit(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=base_va, base_tr=base_tr)
 
     real_train = harness.lgb.train
     monkeypatch.setattr(candidate, "features", stub)
+    monkeypatch.setattr(candidate, "fit_predict", spy)
     monkeypatch.setattr(harness.lgb, "train", lambda params, *a, **k: real_train(params | {"num_threads": 2}, *a, **k))
     capsys.readouterr()
     sc.main()
@@ -247,10 +257,20 @@ def test_end_to_end_on_toy_universes(env, src, monkeypatch, capsys):
 
     assert calls == [{"tickers": DEV, "events": "events.parquet", "market": None}, {"tickers": HOLD, "events": "holdout_events.parquet", "market": DEV}]
     assert (conf / "lock").is_file() and harness.confirmation_enabled()
+    assert len(fits) == 7
+    for fit in fits:
+        assert len(fit["base_tr"]) == fit["n_tr"] and len(fit["base_va"]) == fit["n_va"]
+        assert list(fit["base_tr"].columns) == ["garch", "ewma", "har_pooled"] == list(fit["base_va"].columns)
+        assert set(fit["base_tr"].index.get_level_values("ticker")) == set(DEV)
+        assert np.isfinite(fit["base_tr"].to_numpy()).all() and np.isfinite(fit["base_va"].to_numpy()).all()
+    assert fits[0]["base_tr"] is fits[1]["base_tr"]
+    assert set(fits[0]["base_va"].index.get_level_values("ticker")) == set(DEV)
+    for fit in fits[1:]:
+        assert set(fit["base_va"].index.get_level_values("ticker")) == set(HOLD)
     res = json.loads((conf / "results.json").read_text())
     assert set(res["axes"]) == {"dev50", "holdout", "holdout_folds"}
     assert res["tickers"] == {"dev50": 3, "holdout": 2, "holdout_folds": 2}
-    assert res["config_hash"] == load("run_vol", "run_vol.py").config_hash(CFG)
+    assert res["config_hash"] == load("run_vol", "run_vol.py").config_hash(cfg)
     for ax, folds in [("dev50", ["2022", "pooled"]), ("holdout", ["2022", "pooled"]), ("holdout_folds", ["2017", "2018", "2019", "2020", "2021", "pooled"])]:
         assert set(res["axes"][ax]) == {"cand vs garch", "cand vs har_pooled", "har_pooled"} | {f"{c} vs har_pooled" for c in harness.COLS if c != "har_pooled"}
         for rows in res["axes"][ax].values():

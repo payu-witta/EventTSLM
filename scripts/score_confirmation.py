@@ -59,9 +59,9 @@ def hold_base(wide_h, ph, tr, va, p50, tr50):
     return pd.DataFrame(dict(zip(harness.COLS, parts)), index=ph.index[va])
 
 
-def fit_cand(Xa, pa, ma, Xb, base, cfg):
+def fit_cand(Xa, pa, ma, Xb, btr, bva, cfg):
     dates = pa.index.get_level_values("date")[ma]
-    return candidate.fit_predict(Xa[ma], pa["y"].to_numpy()[ma], pa["rv_fwd"].to_numpy()[ma], dates, Xb, cfg, 0, base_va=base)[0]
+    return candidate.fit_predict(Xa[ma], pa["y"].to_numpy()[ma], pa["rv_fwd"].to_numpy()[ma], dates, Xb, cfg, 0, base_va=bva, base_tr=btr)[0]
 
 
 def frame(panel, mask, base, f):
@@ -86,17 +86,21 @@ def score(cfg):
     Xh = candidate.features(wide_h, ext, panel_h, d / "events" / "holdout_events.parquet", market_wide=wide)[cols]
     axes = {}
     b1 = harness.run_baselines(wide, panel, dv, cf)
-    axes["dev50"] = {"2022": frame(panel, cf, b1, fit_cand(X, panel, dv, X[cf], b1, cfg))}
+    btr, bva = harness.bases(wide, panel, dv, cf)
+    axes["dev50"] = {"2022": frame(panel, cf, b1, fit_cand(X, panel, dv, X[cf], btr, bva, cfg))}
     b2 = hold_base(wide_h, panel_h, dvh, cfh, panel, dv)
-    axes["holdout"] = {"2022": frame(panel_h, cfh, b2, fit_cand(X, panel, dv, Xh[cfh], b2, cfg))}
+    bva_h = harness.bases(wide_h, panel_h, dvh, cfh)[1]
+    axes["holdout"] = {"2022": frame(panel_h, cfh, b2, fit_cand(X, panel, dv, Xh[cfh], btr, bva_h, cfg))}
     dp = harness.dev_panel(panel)
     dh = harness.dev_panel(panel_h)
     Xd = X[dv]
     Xdh = Xh[dvh]
     axes["holdout_folds"] = {}
-    for (y, tr, _), (_, trh, vah) in zip(harness.folds(dp), harness.folds(dh)):
+    for (y, tr, va), (_, trh, vah) in zip(harness.folds(dp), harness.folds(dh)):
         b3 = hold_base(wide_h, dh, trh, vah, dp, tr)
-        axes["holdout_folds"][str(y)] = frame(dh, vah, b3, fit_cand(Xd, dp, tr, Xdh[vah], b3, cfg))
+        btr3 = harness.bases(wide, dp, tr, va)[0]
+        bva3 = harness.bases(wide_h, dh, trh, vah)[1]
+        axes["holdout_folds"][str(y)] = frame(dh, vah, b3, fit_cand(Xd, dp, tr, Xdh[vah], btr3, bva3, cfg))
     return axes
 
 
