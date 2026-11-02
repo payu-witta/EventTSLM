@@ -1,16 +1,60 @@
+import copy
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import torch
+from sklearn.linear_model import Ridge
 from volrisk import harness
 
 CONFIG = {
-    "features": ["lrv1", "lrv5", "lrv22", "lrv66", "lrv252", "labs5", "labs22", "lpk1", "lpk5", "lpk22", "lgk5", "lgk22", "lrs5", "lrs22", "lgap5", "lgap22", "gap_share22", "r1", "r5", "r22", "lvol1_22", "lvol5_22", "mkt_r1", "mkt_lrv5", "mkt_lrv22", "disp1", "disp5", "beta252", "lidio252", "lvix", "dlvix5", "vrp22", "spx_lrv5", "spx_lrv22", "spx_lpk5", "dow", "month", "span_days", "since_er"],
+    "model": "lgb",
+    "loss": "l2",
+    "groups": {"rv": True, "range": True, "gap_signed": True, "volume": True, "market": True, "vix": True, "calendar": True, "since_er": True},
+    "extras": {"ticker_id": False, "semivar": False, "quarticity": False, "to_er_est": False},
     "params": {"objective": "regression", "num_leaves": 31, "learning_rate": 0.03, "min_data_in_leaf": 500, "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "lambda_l2": 5.0, "num_threads": 8, "verbose": -1},
     "rounds": 3000,
-    "early_stop": 200
+    "early_stop": 200,
+    "ridge_alphas": [0.1, 1.0, 10.0, 100.0],
+    "mlp": {"hidden": 64, "epochs": 200, "lr": 1e-3, "batch": 4096, "patience": 20},
+    "avg_with": []
 }
 
-best_iters = []
+GROUPS = {
+    "rv": ["lrv1", "lrv5", "lrv22", "lrv66", "lrv252", "labs5", "labs22"],
+    "range": ["lpk1", "lpk5", "lpk22", "lgk5", "lgk22", "lrs5", "lrs22"],
+    "gap_signed": ["lgap5", "lgap22", "gap_share22", "r1", "r5", "r22"],
+    "volume": ["lvol1_22", "lvol5_22"],
+    "market": ["mkt_r1", "mkt_lrv5", "mkt_lrv22", "disp1", "disp5", "beta252", "lidio252"],
+    "vix": ["lvix", "dlvix5", "vrp22", "spx_lrv5", "spx_lrv22", "spx_lpk5"],
+    "calendar": ["dow", "month", "span_days"],
+    "since_er": ["since_er"]
+}
+
+EXTRAS = {
+    "ticker_id": ["ticker_id"],
+    "semivar": ["lsv_neg5", "lsv_neg22", "lsv_pos5", "lsv_pos22"],
+    "quarticity": ["lrq22", "harq1"],
+    "to_er_est": ["to_er_est", "er5_est"]
+}
+
+ALL = [c for g in (GROUPS, EXTRAS) for v in g.values() for c in v]
+
+
+def merge(cfg, overrides):
+    out = copy.deepcopy(cfg)
+    for key, val in overrides.items():
+        *path, last = key.split(".")
+        d = out
+        for p in path:
+            d = d[p]
+        if last not in d and key.split(".")[0] != "params":
+            raise KeyError(key)
+        d[last] = val
+    return out
+
+
+def columns(cfg):
+    return [c for k, v in GROUPS.items() if cfg["groups"][k] for c in v] + [c for k, v in EXTRAS.items() if cfg["extras"][k] for c in v]
 
 
 def avg(x, w):
@@ -33,18 +77,37 @@ def rs(h, l, o, c):
     return np.log(h / o) * np.log(h / c) + np.log(l / o) * np.log(l / c)
 
 
-def since_er(idx, cols, events_path):
+def er_filings(events_path):
     ev = pd.read_parquet(events_path, columns=["ticker", "accepted_et", "items"])
     is_er = ev["items"].fillna("").str.split(",").map(lambda s: "2.02" in [x.strip() for x in s])
     ev = ev[is_er & ev["accepted_et"].notna()]
     day = pd.DatetimeIndex(pd.to_datetime(ev["accepted_et"])).normalize().as_unit("ns")
+    return ev["ticker"].to_numpy(), day
+
+
+def since_er(idx, cols, tk, day):
     q = idx.searchsorted(day)
-    c = cols.get_indexer(ev["ticker"])
+    c = cols.get_indexer(tk)
     ok = (c >= 0) & (q < len(idx))
     last = np.full((len(idx), len(cols)), np.nan)
     last[q[ok], c[ok]] = q[ok]
     last = pd.DataFrame(last, index=idx, columns=cols).ffill()
     return last.rsub(np.arange(len(idx)), axis=0).fillna(130).clip(upper=130)
+
+
+def to_er_est(idx, cols, tk, day):
+    step = pd.Timedelta(days=364)
+    ext = idx.append(pd.bdate_range(idx[-1] + pd.Timedelta(days=1), idx[-1] + pd.Timedelta(days=400)))
+    out = np.full((len(idx), len(cols)), 130.0)
+    for j, t in enumerate(cols):
+        d = day[tk == t].unique().sort_values()
+        if len(d) == 0:
+            continue
+        i = np.minimum(d.searchsorted(idx - step, side="right"), len(d) - 1)
+        ok = (d[i] > idx - step) & (d[i] <= idx)
+        k = ext.searchsorted(d[i] + step)
+        out[ok, j] = np.minimum(k - np.arange(len(idx)), 130)[ok]
+    return pd.DataFrame(out, index=idx, columns=cols)
 
 
 def features(wide, ext, panel, events_path="data/events/events.parquet"):
@@ -53,6 +116,7 @@ def features(wide, ext, panel, events_path="data/events/events.parquet"):
     o, h, l, c = wide["aopen"], wide["ahigh"], wide["alow"], wide["aclose"]
     r = harness.log_returns(wide)
     r2 = r**2
+    r4 = r**4
     g2 = np.log(o / c.shift(1)) ** 2
     vol = wide["volume"]
     m = r.mean(axis=1)
@@ -65,6 +129,8 @@ def features(wide, ext, panel, events_path="data/events/events.parquet"):
     lrv22 = l5(avg(r2, 22))
     lvix = np.log(ext["vix_close"])
     sr = np.log(ext["spx_close"]).diff()
+    tk, day = er_filings(events_path)
+    est = to_er_est(idx, cols, tk, day)
     d = {
         "lrv1": l5(r2),
         "lrv5": l5(avg(r2, 5)),
@@ -101,26 +167,162 @@ def features(wide, ext, panel, events_path="data/events/events.parquet"):
         "spx_lrv5": l5(avg(sr**2, 5)),
         "spx_lrv22": l5(avg(sr**2, 22)),
         "spx_lpk5": l5(avg(pk(ext["spx_high"], ext["spx_low"]), 5)),
-        "since_er": since_er(idx, cols, events_path)
+        "since_er": since_er(idx, cols, tk, day),
+        "lsv_neg5": l5(avg(r2 * (r < 0), 5)),
+        "lsv_neg22": l5(avg(r2 * (r < 0), 22)),
+        "lsv_pos5": l5(avg(r2 * (r > 0), 5)),
+        "lsv_pos22": l5(avg(r2 * (r > 0), 22)),
+        "lrq22": np.log(5 * avg(r4, 22) + harness.EPS**2),
+        "harq1": np.sqrt(avg(r4, 22)) * np.exp(l5(r2)),
+        "to_er_est": est,
+        "er5_est": (est <= 5).astype(float)
     }
     rp = panel["pos"].to_numpy()
-    cp = cols.get_indexer(panel.index.get_level_values("ticker"))
+    tick = panel.index.get_level_values("ticker")
+    cp = cols.get_indexer(tick)
     out = {k: v.to_numpy()[rp, cp] if v.ndim == 2 else v.to_numpy()[rp] for k, v in d.items()}
     dates = panel.index.get_level_values("date")
     out["dow"] = dates.dayofweek.to_numpy()
     out["month"] = dates.month.to_numpy()
     out["span_days"] = (idx[rp + 5] - idx[rp + 1]).days.to_numpy() + 1
-    return pd.DataFrame(out, index=panel.index)[CONFIG["features"]]
+    out["ticker_id"] = pd.Index(sorted(cols)).get_indexer(tick)
+    return pd.DataFrame(out, index=panel.index)[ALL]
 
 
-def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed):
+def need(X, names, model):
+    miss = [n for n in names if n not in X.columns]
+    if miss:
+        raise ValueError(f"{model} needs columns {miss}")
+
+
+def dummies(ids, cats):
+    return (np.asarray(ids)[:, None] == cats).astype(float)
+
+
+def har_design(X, cats, cols):
+    return np.column_stack([dummies(X["ticker_id"], cats), X[cols].to_numpy(float)])
+
+
+def cat_index(X):
+    return [list(X.columns).index("ticker_id")] if "ticker_id" in X.columns else None
+
+
+def design(X_tr, X_va, fit):
+    cols = [c for c in X_tr.columns if c != "ticker_id"]
+    a = X_tr[cols].to_numpy(float)
+    b = X_va[cols].to_numpy(float)
+    mu = a[fit].mean(axis=0)
+    sd = a[fit].std(axis=0)
+    sd[sd == 0] = 1.0
+    a = (a - mu) / sd
+    b = (b - mu) / sd
+    if "ticker_id" in X_tr.columns:
+        cats = np.unique(X_tr["ticker_id"])
+        a = np.column_stack([a, dummies(X_tr["ticker_id"], cats)])
+        b = np.column_stack([b, dummies(X_va["ticker_id"], cats)])
+    return a, b
+
+
+def fit_lgb(X_tr, y, rv, fit, tail, X_va, cfg, seed):
+    params = cfg["params"] | {"seed": seed}
+    if cfg["loss"] == "gamma":
+        params |= {"objective": "gamma", "metric": "gamma"}
+    f, it = harness.lgb_predict(X_tr.to_numpy(float), y, rv, fit, tail, X_va.to_numpy(float), params, cfg["rounds"], cfg["early_stop"], cat_index(X_tr))
+    return f, {"best_iter": int(it)}
+
+
+def fit_ridge(X_tr, y, rv, fit, tail, X_va, cfg):
+    a, b = design(X_tr, X_va, fit)
+    models = [Ridge(alpha=al).fit(a[fit], y[fit]) for al in cfg["ridge_alphas"]]
+    errs = [np.mean((m.predict(a[tail]) - y[tail]) ** 2) for m in models]
+    k = int(np.argmin(errs))
+    c = harness.calibrate(rv[fit], np.exp(models[k].predict(a[fit])))
+    return c * np.exp(models[k].predict(b)), {"alpha": cfg["ridge_alphas"][k]}
+
+
+def fit_har_vix(X_tr, y, rv, X_va):
+    cols = ["lrv1", "lrv5", "lrv22", "lvix"]
+    need(X_tr, ["ticker_id"] + cols, "har_vix")
+    cats = np.unique(X_tr["ticker_id"])
+    a = har_design(X_tr, cats, cols)
+    b = np.linalg.lstsq(a, y, rcond=None)[0]
+    c = harness.calibrate(rv, np.exp(a @ b))
+    return c * np.exp(har_design(X_va, cats, cols) @ b), {}
+
+
+def fit_resid(X_tr, y, rv, fit, tail, X_va, cfg, seed):
+    cols = ["lrv1", "lrv5", "lrv22"]
+    need(X_tr, ["ticker_id"] + cols, "resid_lgb")
+    cats = np.unique(X_tr["ticker_id"])
+    a = har_design(X_tr, cats, cols)
+    b = np.linalg.lstsq(a[fit], y[fit], rcond=None)[0]
+    h = a @ b
+    x = X_tr.to_numpy(float)
+    cat = cat_index(X_tr) or "auto"
+    dfit = lgb.Dataset(x[fit], (y - h)[fit], categorical_feature=cat)
+    dtail = lgb.Dataset(x[tail], (y - h)[tail], reference=dfit, categorical_feature=cat)
+    params = cfg["params"] | {"seed": seed, "objective": "regression"}
+    bst = lgb.train(params, dfit, num_boost_round=cfg["rounds"], valid_sets=[dtail], callbacks=[lgb.early_stopping(cfg["early_stop"], verbose=False)])
+    it = bst.best_iteration
+    c = harness.calibrate(rv[fit], np.exp(h[fit] + bst.predict(x[fit], num_iteration=it)))
+    pred = har_design(X_va, cats, cols) @ b + bst.predict(X_va.to_numpy(float), num_iteration=it)
+    return c * np.exp(pred), {"best_iter": int(it)}
+
+
+def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
+    torch.set_num_threads(8)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    m = cfg["mlp"]
+    a, b = design(X_tr, X_va, fit)
+    mu = y[fit].mean()
+    xa = torch.tensor(a, dtype=torch.float32)
+    ya = torch.tensor(y - mu, dtype=torch.float32)
+    xf, yf, xt, yt = xa[fit], ya[fit], xa[tail], ya[tail]
+    net = torch.nn.Sequential(torch.nn.Linear(a.shape[1], m["hidden"]), torch.nn.ReLU(), torch.nn.Linear(m["hidden"], m["hidden"]), torch.nn.ReLU(), torch.nn.Linear(m["hidden"], 1))
+    opt = torch.optim.Adam(net.parameters(), lr=m["lr"])
+    gen = torch.Generator().manual_seed(seed)
+    best, wait, epoch, state = np.inf, 0, 0, None
+    for e in range(m["epochs"]):
+        perm = torch.randperm(len(xf), generator=gen)
+        for i in range(0, len(xf), m["batch"]):
+            j = perm[i:i + m["batch"]]
+            opt.zero_grad()
+            ((net(xf[j]).squeeze(1) - yf[j]) ** 2).mean().backward()
+            opt.step()
+        with torch.no_grad():
+            v = float(((net(xt).squeeze(1) - yt) ** 2).mean())
+        if v < best:
+            best, wait, epoch, state = v, 0, e + 1, copy.deepcopy(net.state_dict())
+        else:
+            wait += 1
+            if wait >= m["patience"]:
+                break
+    net.load_state_dict(state)
+    with torch.no_grad():
+        pf = net(xf).squeeze(1).numpy().astype(float) + mu
+        pv = net(torch.tensor(b, dtype=torch.float32)).squeeze(1).numpy().astype(float) + mu
+    c = harness.calibrate(rv[fit], np.exp(pf))
+    return c * np.exp(pv), {"epochs": epoch}
+
+
+def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None):
     fit, tail = harness.inner_split(dates_tr, pd.DatetimeIndex(dates_tr).unique().sort_values())
-    X_tr = np.asarray(X_tr, dtype=float)
-    y_tr = np.asarray(y_tr, dtype=float)
-    rv_tr = np.asarray(rv_tr, dtype=float)
-    dfit = lgb.Dataset(X_tr[fit], y_tr[fit])
-    dtail = lgb.Dataset(X_tr[tail], y_tr[tail], reference=dfit)
-    bst = lgb.train(cfg["params"] | {"seed": seed}, dfit, num_boost_round=cfg["rounds"], valid_sets=[dtail], callbacks=[lgb.early_stopping(cfg["early_stop"], verbose=False)])
-    best_iters.append(bst.best_iteration)
-    c = harness.calibrate(rv_tr[tail], np.exp(bst.predict(X_tr[tail], num_iteration=bst.best_iteration)))
-    return c * np.exp(bst.predict(np.asarray(X_va, dtype=float), num_iteration=bst.best_iteration))
+    y = np.asarray(y_tr, dtype=float)
+    rv = np.asarray(rv_tr, dtype=float)
+    model = cfg["model"]
+    if model == "lgb":
+        f, info = fit_lgb(X_tr, y, rv, fit, tail, X_va, cfg, seed)
+    elif model == "ridge":
+        f, info = fit_ridge(X_tr, y, rv, fit, tail, X_va, cfg)
+    elif model == "har_vix":
+        f, info = fit_har_vix(X_tr, y, rv, X_va)
+    elif model == "resid_lgb":
+        f, info = fit_resid(X_tr, y, rv, fit, tail, X_va, cfg, seed)
+    elif model == "mlp":
+        f, info = fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed)
+    else:
+        raise ValueError(f"unknown model {model}")
+    if cfg["avg_with"]:
+        f = np.mean([f] + [base_va[n].to_numpy(float) for n in cfg["avg_with"]], axis=0)
+    return f, info
