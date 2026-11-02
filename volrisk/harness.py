@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -89,8 +90,20 @@ def dev_panel(panel):
     return panel[panel["tend"] < pd.Timestamp(DEV_END)]
 
 
+def confirmation_enabled():
+    return os.environ.get("VOLRISK_CONFIRMATION") == "1"
+
+
 def confirmation_panel(panel):
-    raise NotImplementedError("confirmation reads are not enabled in phase 1")
+    if not confirmation_enabled():
+        raise RuntimeError("confirmation reads are locked")
+    return panel[panel["tend"] >= pd.Timestamp(DEV_END)]
+
+
+def load_holdout(path="data/prices/holdout/raw.parquet"):
+    if not confirmation_enabled():
+        raise RuntimeError("holdout reads are locked")
+    return load_wide(path)
 
 
 def folds(panel, years=FOLD_YEARS):
@@ -208,19 +221,26 @@ def bl_garch(wide, panel, train, val):
     return f
 
 
+def lgb_predict(x, y, rv, fit, tail, x_va, params, rounds, es, categorical=None):
+    cat = categorical or "auto"
+    gamma = params["objective"] == "gamma"
+    lab = rv + EPS if gamma else y
+    dfit = lgb.Dataset(x[fit], lab[fit], categorical_feature=cat)
+    dtail = lgb.Dataset(x[tail], lab[tail], reference=dfit, categorical_feature=cat)
+    bst = lgb.train(params, dfit, num_boost_round=rounds, valid_sets=[dtail], callbacks=[lgb.early_stopping(es, verbose=False)])
+    it = bst.best_iteration
+    if gamma:
+        return bst.predict(x_va, num_iteration=it), it
+    c = calibrate(rv[fit], np.exp(bst.predict(x[fit], num_iteration=it)))
+    return c * np.exp(bst.predict(x_va, num_iteration=it)), it
+
+
 def bl_lgb_har(panel, train, val, seed=0, rounds=2000):
     dates = panel.index.get_level_values("date")
     fit, tail = inner_split(dates[train], dates.unique().sort_values())
     x = panel[HAR].to_numpy()
-    xtr = x[train]
-    y = panel["y"].to_numpy()[train]
-    rv = panel["rv_fwd"].to_numpy()[train]
     params = {"objective": "regression", "num_leaves": 31, "learning_rate": 0.05, "min_data_in_leaf": 200, "lambda_l2": 1.0, "feature_fraction": 1.0, "num_threads": 8, "seed": seed, "verbose": -1}
-    dfit = lgb.Dataset(xtr[fit], y[fit])
-    dtail = lgb.Dataset(xtr[tail], y[tail], reference=dfit)
-    bst = lgb.train(params, dfit, num_boost_round=rounds, valid_sets=[dtail], callbacks=[lgb.early_stopping(100, verbose=False)])
-    c = calibrate(rv[tail], np.exp(bst.predict(xtr[tail], num_iteration=bst.best_iteration)))
-    return c * np.exp(bst.predict(x[val], num_iteration=bst.best_iteration))
+    return lgb_predict(x[train], panel["y"].to_numpy()[train], panel["rv_fwd"].to_numpy()[train], fit, tail, x[val], params, rounds, 100)[0]
 
 
 def run_baselines(wide, panel, train, val):

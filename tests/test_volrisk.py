@@ -210,7 +210,7 @@ def test_inner_split(full):
         assert fit.sum() + tail.sum() < tr.sum()
 
 
-def test_dev_filter_and_confirmation(wide):
+def test_dev_filter_and_confirmation(wide, monkeypatch):
     panel = h.build_panel(wide)
     dev = h.dev_panel(panel)
     cut = pd.Timestamp(h.DEV_END)
@@ -218,8 +218,36 @@ def test_dev_filter_and_confirmation(wide):
     assert (dev["tend"] < cut).all()
     assert len(dev) == (panel["tend"] < cut).sum() < len(panel)
     assert dev.index.get_level_values("date").max() == wide["aclose"].index[wide["aclose"].index.searchsorted(cut) - 6]
-    with pytest.raises(NotImplementedError):
+    monkeypatch.delenv("VOLRISK_CONFIRMATION", raising=False)
+    with pytest.raises(RuntimeError, match="confirmation reads are locked"):
         h.confirmation_panel(panel)
+    monkeypatch.setenv("VOLRISK_CONFIRMATION", "0")
+    with pytest.raises(RuntimeError, match="confirmation reads are locked"):
+        h.confirmation_panel(panel)
+    monkeypatch.setenv("VOLRISK_CONFIRMATION", "1")
+    conf = h.confirmation_panel(panel)
+    assert (conf["tend"] >= cut).all()
+    assert len(conf) + len(dev) == len(panel)
+    assert dev.index.intersection(conf.index).empty
+    assert dev.index.append(conf.index).sort_values().equals(panel.index)
+
+
+def test_load_holdout_guard(tmp_path, close, monkeypatch):
+    path = tmp_path / "raw.parquet"
+    toy_long(close).to_parquet(path)
+    monkeypatch.delenv("VOLRISK_CONFIRMATION", raising=False)
+    assert not h.confirmation_enabled()
+    with pytest.raises(RuntimeError, match="holdout reads are locked"):
+        h.load_holdout(str(path))
+    monkeypatch.setenv("VOLRISK_CONFIRMATION", "0")
+    assert not h.confirmation_enabled()
+    with pytest.raises(RuntimeError, match="holdout reads are locked"):
+        h.load_holdout(str(path))
+    monkeypatch.setenv("VOLRISK_CONFIRMATION", "1")
+    assert h.confirmation_enabled()
+    out = h.load_holdout(str(path))
+    assert sorted(out) == sorted(h.load_wide(str(path)))
+    assert list(out["aclose"].columns) == ["AAA", "MMM", "ZZZ"]
 
 
 def test_folds_raise_on_empty(wide):
@@ -369,6 +397,52 @@ def test_lgb_har_runs(big):
     _, tr, va = h.folds(panel, [2018])[0]
     f = h.bl_lgb_har(panel, tr, va, rounds=30)
     assert f.shape == (va.sum(),) and np.isfinite(f).all() and (f > 0).all()
+
+
+def lgb_toy(rv, n_va=100):
+    rng = np.random.default_rng(0)
+    n = len(rv)
+    x = rng.normal(size=(n, 3))
+    fit = np.arange(n) < 400
+    tail = ~fit
+    params = {"objective": "regression", "num_leaves": 7, "learning_rate": 0.1, "min_data_in_leaf": 20, "num_threads": 2, "seed": 0, "verbose": -1}
+    return x, fit, tail, rng.normal(size=(n_va, 3)), params
+
+
+def test_lgb_predict_regression_calibrates_on_fit_rows():
+    rng = np.random.default_rng(1)
+    rv = rng.uniform(0, 2e-3, 600)
+    rv[400:] *= 3
+    y = np.full(600, np.log(1e-3))
+    x, fit, tail, x_va, params = lgb_toy(rv)
+    f, it = h.lgb_predict(x, y, rv, fit, tail, x_va, params, 50, 10)
+    assert f.shape == (100,) and it >= 1
+    np.testing.assert_allclose(f, np.full(100, (rv[fit] + h.EPS).mean()), rtol=1e-6)
+    assert abs(f[0] - (rv[tail] + h.EPS).mean()) > 1e-4
+
+
+def test_lgb_predict_gamma_has_no_scalar():
+    rng = np.random.default_rng(2)
+    rv = np.full(600, 1e-3)
+    y = np.log(rv + h.EPS) + rng.normal(0, 1, 600)
+    x, fit, tail, x_va, params = lgb_toy(rv)
+    params["objective"] = "gamma"
+    f, it = h.lgb_predict(x, y, rv, fit, tail, x_va, params, 50, 10)
+    assert f.shape == (100,) and it >= 1
+    assert np.isfinite(f).all() and (f > 0).all()
+    np.testing.assert_allclose(f, np.full(100, 1e-3 + h.EPS), rtol=1e-3)
+
+
+def test_lgb_predict_categorical_indices():
+    rng = np.random.default_rng(3)
+    rv = rng.uniform(1e-4, 2e-3, 600)
+    x, fit, tail, x_va, params = lgb_toy(rv)
+    x[:, 2] = rng.integers(0, 4, 600)
+    x_va[:, 2] = rng.integers(0, 4, 100)
+    for obj in ["regression", "gamma"]:
+        params["objective"] = obj
+        f, _ = h.lgb_predict(x, np.log(rv + h.EPS), rv, fit, tail, x_va, params, 30, 10, categorical=[2])
+        assert np.isfinite(f).all() and (f > 0).all()
 
 
 def test_run_baselines_columns(big):
