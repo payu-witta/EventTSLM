@@ -298,6 +298,99 @@ def test_avg_with_averages_final_forecasts(toy, feats):
     assert both == pytest.approx((f0 + base["har_pooled"].to_numpy() + base["garch"].to_numpy()) / 3)
 
 
+def toy_bases(panel, idx):
+    dates = panel.index.get_level_values("date")
+    b = pd.DataFrame({"garch": panel["rv22_5"].to_numpy() + 1e-5, "ewma": panel["ewma5"].to_numpy() + 1e-5, "har_pooled": panel["rv5"].to_numpy() + 1e-5}, index=panel.index)
+    return b[np.asarray(dates <= idx[690])], b[np.asarray(dates >= idx[700])]
+
+
+def run3(toy, feats, over, **kw):
+    wide, ext, panel = toy
+    cfg = candidate.merge(CHEAP, over)
+    X_tr, y, rv, dates, X_va, n = build(feats, panel, wide["aclose"].index, cfg)
+    btr, bva = toy_bases(panel, wide["aclose"].index)
+    return candidate.fit_predict(X_tr, y, rv, dates, X_va, cfg, 0, base_va=bva, base_tr=btr, **kw), bva, btr, (X_tr, y, rv, dates, X_va)
+
+
+def test_merge_accepts_phase3_keys():
+    cfg = candidate.merge(candidate.CONFIG, {"base": "garch", "base_feature": True, "blend_with": "garch", "blend_grid": [0.0, 1.0]})
+    assert cfg["base"] == "garch" and cfg["base_feature"] is True and cfg["blend_with"] == "garch" and cfg["blend_grid"] == [0.0, 1.0]
+    assert candidate.CONFIG["base"] is None and candidate.CONFIG["blend_with"] is None and len(candidate.CONFIG["blend_grid"]) == 11
+
+
+def test_base_path_stays_at_the_base_when_trees_are_suppressed(toy, feats):
+    for base in ["garch", "ewma", "har_pooled"]:
+        (f, info), bva, _, _ = run3(toy, feats, {"loss": "gamma", "base": base, "rounds": 1, "params.learning_rate": 1e-6})
+        assert np.isfinite(f).all() and (f > 0).all()
+        assert f == pytest.approx(bva[base].to_numpy(), rel=1e-3)
+        assert info["base"] == base and info["best_iter"] >= 1
+
+
+def test_base_path_with_real_trees_is_positive(toy, feats):
+    (f, info), _, _, _ = run3(toy, feats, {"loss": "gamma", "base": "ewma", "extras.to_er_est": True})
+    assert np.isfinite(f).all() and (f > 0).all()
+
+
+def test_base_needs_gamma_lgb_and_bases(toy, feats):
+    for over in [{"base": "garch"}, {"base": "garch", "loss": "gamma", "model": "ridge"}]:
+        with pytest.raises(ValueError):
+            run3(toy, feats, over)
+    wide, ext, panel = toy
+    cfg = candidate.merge(CHEAP, {"loss": "gamma", "base": "garch"})
+    X_tr, y, rv, dates, X_va, n = build(feats, panel, wide["aclose"].index, cfg)
+    with pytest.raises(ValueError):
+        candidate.fit_predict(X_tr, y, rv, dates, X_va, cfg, 0)
+
+
+def test_base_feature_appends_lbase_last(toy, feats, monkeypatch):
+    seen = []
+    real = harness.lgb_predict
+
+    def spy(x, *a, **k):
+        seen.append(x)
+        return real(x, *a, **k)
+
+    monkeypatch.setattr(harness, "lgb_predict", spy)
+    over = {"loss": "gamma", "base": "ewma", "rounds": 1}
+    run3(toy, feats, over)
+    (_, _), _, btr, (X_tr, _, _, _, _) = run3(toy, feats, over | {"base_feature": True})
+    assert seen[0].shape[1] == X_tr.shape[1] and seen[1].shape[1] == X_tr.shape[1] + 1
+    assert seen[1][:, -1] == pytest.approx(np.log(btr["ewma"].to_numpy()))
+
+
+def test_blend_picks_w_from_the_grid_on_the_tail(toy, feats):
+    wide, ext, panel = toy
+    over = {"model": "har_vix", "extras.ticker_id": True, "blend_with": "garch", "blend_grid": [0.0, 1.0]}
+    (f0, i0), bva, btr, (X_tr, y, rv, dates, X_va) = run3(toy, feats, over)
+    cfg = candidate.merge(CHEAP, over)
+    perfect = btr.assign(garch=rv + harness.EPS)
+    f, info = candidate.fit_predict(X_tr, y, rv, dates, X_va, cfg, 0, base_va=bva, base_tr=perfect)
+    assert info["w"] == 0.0
+    assert f == pytest.approx(bva["garch"].to_numpy())
+    awful = btr.assign(garch=1e3)
+    f, info = candidate.fit_predict(X_tr, y, rv, dates, X_va, cfg, 0, base_va=bva, base_tr=awful)
+    full = candidate.fit_predict(X_tr, y, rv, dates, X_va, candidate.merge(cfg, {"blend_with": None}), 0)[0]
+    assert info["w"] == 1.0
+    assert f == pytest.approx(full)
+    grid = candidate.merge(cfg, {"blend_grid": candidate.CONFIG["blend_grid"]})
+    assert candidate.fit_predict(X_tr, y, rv, dates, X_va, grid, 0, base_va=bva, base_tr=btr)[1]["w"] in candidate.CONFIG["blend_grid"]
+
+
+@pytest.mark.parametrize("name", ["lgb", "gamma", "ridge", "har_vix", "resid_lgb", "mlp"])
+def test_blend_with_full_weight_reproduces_each_model(toy, feats, name):
+    plain, _, _, _ = run3(toy, feats, CASES[name])
+    (f, info), _, _, _ = run3(toy, feats, CASES[name] | {"blend_with": "garch", "blend_grid": [1.0]})
+    assert info["w"] == 1.0
+    assert f == pytest.approx(plain[0], rel=1e-9)
+
+
+def test_blend_after_avg_with(toy, feats):
+    base = {"model": "har_vix", "extras.ticker_id": True, "avg_with": ["garch"]}
+    plain, _, _, _ = run3(toy, feats, base)
+    (f, info), _, _, _ = run3(toy, feats, base | {"blend_with": "ewma", "blend_grid": [1.0]})
+    assert f == pytest.approx(plain[0]) and info["w"] == 1.0
+
+
 def test_ledger_header_once_and_column_count(tmp_path):
     rv = load_runner()
     path = tmp_path / "sub" / "trials.tsv"

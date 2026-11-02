@@ -106,6 +106,17 @@ def load_holdout(path="data/prices/holdout/raw.parquet"):
     return load_wide(path)
 
 
+def load_holdout_dev(path="data/prices/holdout/raw.parquet", index=None):
+    if os.environ.get("VOLRISK_HOLDOUT_DEV") != "1":
+        raise RuntimeError("holdout development reads are locked")
+    wide = load_wide(path)
+    if index is None:
+        return wide
+    if not index.isin(wide["close"].index).all():
+        raise ValueError("index has dates missing from the holdout data")
+    return {k: v.loc[index] for k, v in wide.items()}
+
+
 def folds(panel, years=FOLD_YEARS):
     dates = panel.index.get_level_values("date")
     udates = dates.unique().sort_values()
@@ -194,45 +205,71 @@ def bl_har_ticker(panel, train, val):
     return f[val]
 
 
-def bl_har_pooled(panel, train, val):
+def har_pooled_fit(panel, train):
     dummies = pd.get_dummies(panel.index.get_level_values("ticker")).to_numpy(float)
     x = np.column_stack([dummies, panel[HAR].to_numpy()])
     b = np.linalg.lstsq(x[train], panel["y"].to_numpy()[train], rcond=None)[0]
     c = calibrate(panel["rv_fwd"].to_numpy()[train], np.exp(x[train] @ b))
+    return x, b, c
+
+
+def bl_har_pooled(panel, train, val):
+    x, b, c = har_pooled_fit(panel, train)
     return c * np.exp(x[val] @ b)
+
+
+def garch_var(r, t, year, start):
+    first = r.index[r.index.searchsorted(pd.Timestamp(year=year, month=1, day=1))]
+    am = arch_model(r[t], mean="Zero", vol="GARCH", p=1, q=1, dist="t")
+    res = am.fit(last_obs=first, disp="off", show_warning=False)
+    if res.convergence_flag != 0:
+        garch_bad.append((year, t))
+    return res.forecast(horizon=H, start=start, reindex=False).variance.sum(axis=1) / 1e4
 
 
 def bl_garch(wide, panel, train, val):
     r = 100 * log_returns(wide).iloc[1:]
     dates = panel.index.get_level_values("date")[val]
     tk = panel.index.get_level_values("ticker")[val]
-    year = dates[0].year
-    sess = r.index
-    first = sess[sess.searchsorted(pd.Timestamp(year=year, month=1, day=1))]
     f = np.full(len(dates), np.nan)
     for t in tk.unique():
         m = np.asarray(tk == t)
-        am = arch_model(r[t], mean="Zero", vol="GARCH", p=1, q=1, dist="t")
-        res = am.fit(last_obs=first, disp="off", show_warning=False)
-        if res.convergence_flag != 0:
-            garch_bad.append((year, t))
-        v = res.forecast(horizon=H, start=dates[m][0], reindex=False).variance.sum(axis=1) / 1e4
-        f[m] = v.reindex(dates[m]).to_numpy()
+        f[m] = garch_var(r, t, dates[0].year, dates[m][0]).reindex(dates[m]).to_numpy()
     return f
 
 
-def lgb_predict(x, y, rv, fit, tail, x_va, params, rounds, es, categorical=None):
+def bases(wide, panel, train, val):
+    r = 100 * log_returns(wide).iloc[1:]
+    dates = panel.index.get_level_values("date")
+    tk = panel.index.get_level_values("ticker")
+    year = dates[val][0].year
+    g = np.full(len(panel), np.nan)
+    for t in tk.unique():
+        m = np.asarray(tk == t)
+        use = m & (train | val)
+        g[use] = garch_var(r, t, year, dates[m & train][0]).reindex(dates[use]).to_numpy()
+    x, b, c = har_pooled_fit(panel, train)
+    allb = pd.DataFrame({"garch": g, "ewma": panel["ewma5"].to_numpy(), "har_pooled": c * np.exp(x @ b)}, index=panel.index)
+    return allb[train], allb[val]
+
+
+def lgb_predict(x, y, rv, fit, tail, x_va, params, rounds, es, categorical=None, init=None):
     cat = categorical or "auto"
     gamma = params["objective"] == "gamma"
+    if init is not None and not gamma:
+        raise ValueError("init needs the gamma objective")
     lab = rv + EPS if gamma else y
-    dfit = lgb.Dataset(x[fit], lab[fit], categorical_feature=cat)
-    dtail = lgb.Dataset(x[tail], lab[tail], reference=dfit, categorical_feature=cat)
+    sf, st = (None, None) if init is None else (np.log(init[0]), np.log(init[1]))
+    dfit = lgb.Dataset(x[fit], lab[fit], init_score=sf, categorical_feature=cat)
+    dtail = lgb.Dataset(x[tail], lab[tail], init_score=st, reference=dfit, categorical_feature=cat)
     bst = lgb.train(params, dfit, num_boost_round=rounds, valid_sets=[dtail], callbacks=[lgb.early_stopping(es, verbose=False)])
     it = bst.best_iteration
+    if init is not None:
+        return init[2] * np.exp(bst.predict(x_va, raw_score=True, num_iteration=it)), it, init[1] * np.exp(bst.predict(x[tail], raw_score=True, num_iteration=it))
     if gamma:
-        return bst.predict(x_va, num_iteration=it), it
+        return bst.predict(x_va, num_iteration=it), it, bst.predict(x[tail], num_iteration=it)
     c = calibrate(rv[fit], np.exp(bst.predict(x[fit], num_iteration=it)))
-    return c * np.exp(bst.predict(x_va, num_iteration=it)), it
+    return c * np.exp(bst.predict(x_va, num_iteration=it)), it, c * np.exp(bst.predict(x[tail], num_iteration=it))
 
 
 def bl_lgb_har(panel, train, val, seed=0, rounds=2000):

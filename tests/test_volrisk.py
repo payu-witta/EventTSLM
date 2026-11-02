@@ -417,9 +417,11 @@ def test_lgb_predict_regression_calibrates_on_fit_rows():
     rv[400:] *= 3
     y = np.full(600, np.log(1e-3))
     x, fit, tail, x_va, params = lgb_toy(rv)
-    f, it = h.lgb_predict(x, y, rv, fit, tail, x_va, params, 50, 10)
+    f, it, ft = h.lgb_predict(x, y, rv, fit, tail, x_va, params, 50, 10)
     assert f.shape == (100,) and it >= 1
     np.testing.assert_allclose(f, np.full(100, (rv[fit] + h.EPS).mean()), rtol=1e-6)
+    np.testing.assert_allclose(ft, f[0], rtol=1e-6)
+    assert ft.shape == (tail.sum(),)
     assert abs(f[0] - (rv[tail] + h.EPS).mean()) > 1e-4
 
 
@@ -429,10 +431,11 @@ def test_lgb_predict_gamma_has_no_scalar():
     y = np.log(rv + h.EPS) + rng.normal(0, 1, 600)
     x, fit, tail, x_va, params = lgb_toy(rv)
     params["objective"] = "gamma"
-    f, it = h.lgb_predict(x, y, rv, fit, tail, x_va, params, 50, 10)
+    f, it, ft = h.lgb_predict(x, y, rv, fit, tail, x_va, params, 50, 10)
     assert f.shape == (100,) and it >= 1
     assert np.isfinite(f).all() and (f > 0).all()
     np.testing.assert_allclose(f, np.full(100, 1e-3 + h.EPS), rtol=1e-3)
+    np.testing.assert_allclose(ft, np.full(tail.sum(), 1e-3 + h.EPS), rtol=1e-3)
 
 
 def test_lgb_predict_categorical_indices():
@@ -443,8 +446,74 @@ def test_lgb_predict_categorical_indices():
     x_va[:, 2] = rng.integers(0, 4, 100)
     for obj in ["regression", "gamma"]:
         params["objective"] = obj
-        f, _ = h.lgb_predict(x, np.log(rv + h.EPS), rv, fit, tail, x_va, params, 30, 10, categorical=[2])
+        f, _, _ = h.lgb_predict(x, np.log(rv + h.EPS), rv, fit, tail, x_va, params, 30, 10, categorical=[2])
         assert np.isfinite(f).all() and (f > 0).all()
+
+
+def test_lgb_predict_init_tracks_base():
+    rng = np.random.default_rng(4)
+    rv = rng.uniform(1e-4, 2e-3, 600)
+    x, fit, tail, x_va, params = lgb_toy(rv)
+    b = np.exp(rng.normal(-6.5, 0.5, 600))
+    b_va = np.exp(rng.normal(-6.5, 0.5, 100))
+    params["objective"] = "gamma"
+    init = (b[fit], b[tail], b_va)
+    f, it, ft = h.lgb_predict(x, np.log(rv + h.EPS), rv, fit, tail, x_va, params, 50, 10, init=init)
+    assert f.shape == (100,) and ft.shape == (tail.sum(),)
+    assert np.isfinite(f).all() and (f > 0).all() and np.isfinite(ft).all() and (ft > 0).all()
+    params["learning_rate"] = 1e-6
+    f, it, ft = h.lgb_predict(x, np.log(rv + h.EPS), rv, fit, tail, x_va, params, 2, 10, init=init)
+    np.testing.assert_allclose(f, b_va, rtol=0.05)
+    np.testing.assert_allclose(ft, b[tail], rtol=0.05)
+
+
+def test_lgb_predict_init_needs_gamma():
+    rng = np.random.default_rng(5)
+    rv = rng.uniform(1e-4, 2e-3, 600)
+    x, fit, tail, x_va, params = lgb_toy(rv)
+    init = (np.full(fit.sum(), 1e-3), np.full(tail.sum(), 1e-3), np.full(100, 1e-3))
+    with pytest.raises(ValueError):
+        h.lgb_predict(x, np.log(rv + h.EPS), rv, fit, tail, x_va, params, 5, 5, init=init)
+
+
+def test_bases_match_baselines(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    btr, bva = h.bases(w, panel, tr, va)
+    assert list(btr.columns) == ["garch", "ewma", "har_pooled"] and list(bva.columns) == list(btr.columns)
+    assert btr.index.equals(panel.index[tr]) and bva.index.equals(panel.index[va])
+    np.testing.assert_allclose(bva["garch"].to_numpy(), h.bl_garch(w, panel, tr, va), rtol=1e-6)
+    np.testing.assert_allclose(bva["har_pooled"].to_numpy(), h.bl_har_pooled(panel, tr, va))
+    np.testing.assert_array_equal(bva["ewma"].to_numpy(), panel["ewma5"].to_numpy()[va])
+    np.testing.assert_array_equal(btr["ewma"].to_numpy(), panel["ewma5"].to_numpy()[tr])
+    for b in [btr, bva]:
+        assert np.isfinite(b.to_numpy()).all() and (b.to_numpy() > 0).all()
+
+
+def test_load_holdout_dev_guard_and_truncation(tmp_path, close, monkeypatch):
+    path = tmp_path / "raw.parquet"
+    toy_long(close).to_parquet(path)
+    monkeypatch.delenv("VOLRISK_HOLDOUT_DEV", raising=False)
+    with pytest.raises(RuntimeError, match="holdout development reads are locked"):
+        h.load_holdout_dev(str(path))
+    monkeypatch.setenv("VOLRISK_HOLDOUT_DEV", "0")
+    with pytest.raises(RuntimeError, match="holdout development reads are locked"):
+        h.load_holdout_dev(str(path))
+    monkeypatch.delenv("VOLRISK_HOLDOUT_DEV")
+    monkeypatch.setenv("VOLRISK_CONFIRMATION", "1")
+    with pytest.raises(RuntimeError, match="holdout development reads are locked"):
+        h.load_holdout_dev(str(path))
+    monkeypatch.setenv("VOLRISK_HOLDOUT_DEV", "1")
+    full = h.load_holdout_dev(str(path))
+    assert full["aclose"].index.equals(close.index)
+    idx = sessions("2020-08-03", "2021-03-31")
+    cut = h.load_holdout_dev(str(path), idx)
+    assert sorted(cut) == sorted(full)
+    for k in full:
+        assert cut[k].index.equals(idx)
+        pd.testing.assert_frame_equal(cut[k], full[k].loc[idx])
+    with pytest.raises(ValueError):
+        h.load_holdout_dev(str(path), sessions("2020-01-02", "2021-03-31"))
 
 
 def test_run_baselines_columns(big):

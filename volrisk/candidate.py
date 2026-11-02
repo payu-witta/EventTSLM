@@ -16,7 +16,11 @@ CONFIG = {
     "early_stop": 200,
     "ridge_alphas": [0.1, 1.0, 10.0, 100.0],
     "mlp": {"hidden": 64, "epochs": 200, "lr": 1e-3, "batch": 4096, "patience": 20},
-    "avg_with": []
+    "avg_with": [],
+    "base": None,
+    "base_feature": False,
+    "blend_with": None,
+    "blend_grid": [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
 }
 
 GROUPS = {
@@ -224,12 +228,12 @@ def design(X_tr, X_va, fit):
     return a, b
 
 
-def fit_lgb(X_tr, y, rv, fit, tail, X_va, cfg, seed):
+def fit_lgb(X_tr, y, rv, fit, tail, X_va, cfg, seed, init):
     params = cfg["params"] | {"seed": seed}
     if cfg["loss"] == "gamma":
         params |= {"objective": "gamma", "metric": "gamma"}
-    f, it = harness.lgb_predict(X_tr.to_numpy(float), y, rv, fit, tail, X_va.to_numpy(float), params, cfg["rounds"], cfg["early_stop"], cat_index(X_tr))
-    return f, {"best_iter": int(it)}
+    f, it, ft = harness.lgb_predict(X_tr.to_numpy(float), y, rv, fit, tail, X_va.to_numpy(float), params, cfg["rounds"], cfg["early_stop"], cat_index(X_tr), init=init)
+    return f, ft, {"best_iter": int(it)}
 
 
 def fit_ridge(X_tr, y, rv, fit, tail, X_va, cfg):
@@ -238,17 +242,17 @@ def fit_ridge(X_tr, y, rv, fit, tail, X_va, cfg):
     errs = [np.mean((m.predict(a[tail]) - y[tail]) ** 2) for m in models]
     k = int(np.argmin(errs))
     c = harness.calibrate(rv[fit], np.exp(models[k].predict(a[fit])))
-    return c * np.exp(models[k].predict(b)), {"alpha": cfg["ridge_alphas"][k]}
+    return c * np.exp(models[k].predict(b)), c * np.exp(models[k].predict(a[tail])), {"alpha": cfg["ridge_alphas"][k]}
 
 
-def fit_har_vix(X_tr, y, rv, X_va):
+def fit_har_vix(X_tr, y, rv, tail, X_va):
     cols = ["lrv1", "lrv5", "lrv22", "lvix"]
     need(X_tr, ["ticker_id"] + cols, "har_vix")
     cats = np.unique(X_tr["ticker_id"])
     a = har_design(X_tr, cats, cols)
     b = np.linalg.lstsq(a, y, rcond=None)[0]
     c = harness.calibrate(rv, np.exp(a @ b))
-    return c * np.exp(har_design(X_va, cats, cols) @ b), {}
+    return c * np.exp(har_design(X_va, cats, cols) @ b), c * np.exp(a[tail] @ b), {}
 
 
 def fit_resid(X_tr, y, rv, fit, tail, X_va, cfg, seed):
@@ -267,7 +271,7 @@ def fit_resid(X_tr, y, rv, fit, tail, X_va, cfg, seed):
     it = bst.best_iteration
     c = harness.calibrate(rv[fit], np.exp(h[fit] + bst.predict(x[fit], num_iteration=it)))
     pred = har_design(X_va, cats, cols) @ b + bst.predict(X_va.to_numpy(float), num_iteration=it)
-    return c * np.exp(pred), {"best_iter": int(it)}
+    return c * np.exp(pred), c * np.exp(h[tail] + bst.predict(x[tail], num_iteration=it)), {"best_iter": int(it)}
 
 
 def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
@@ -302,28 +306,53 @@ def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
     net.load_state_dict(state)
     with torch.no_grad():
         pf = net(xf).squeeze(1).numpy().astype(float) + mu
+        pt = net(xt).squeeze(1).numpy().astype(float) + mu
         pv = net(torch.tensor(b, dtype=torch.float32)).squeeze(1).numpy().astype(float) + mu
     c = harness.calibrate(rv[fit], np.exp(pf))
-    return c * np.exp(pv), {"epochs": epoch}
+    return c * np.exp(pv), c * np.exp(pt), {"epochs": epoch}
 
 
-def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None):
+def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None):
     fit, tail = harness.inner_split(dates_tr, pd.DatetimeIndex(dates_tr).unique().sort_values())
     y = np.asarray(y_tr, dtype=float)
     rv = np.asarray(rv_tr, dtype=float)
     model = cfg["model"]
+    init = None
+    if cfg["base"]:
+        if model != "lgb" or cfg["loss"] != "gamma":
+            raise ValueError("base needs model lgb and loss gamma")
+        if base_tr is None or base_va is None:
+            raise ValueError("base needs base_tr and base_va")
+        btr = base_tr[cfg["base"]].to_numpy(float)
+        bva = base_va[cfg["base"]].to_numpy(float)
+        init = (btr[fit], btr[tail], bva)
+        if cfg["base_feature"]:
+            X_tr = X_tr.assign(lbase=np.log(btr))
+            X_va = X_va.assign(lbase=np.log(bva))
     if model == "lgb":
-        f, info = fit_lgb(X_tr, y, rv, fit, tail, X_va, cfg, seed)
+        f, ft, info = fit_lgb(X_tr, y, rv, fit, tail, X_va, cfg, seed, init)
     elif model == "ridge":
-        f, info = fit_ridge(X_tr, y, rv, fit, tail, X_va, cfg)
+        f, ft, info = fit_ridge(X_tr, y, rv, fit, tail, X_va, cfg)
     elif model == "har_vix":
-        f, info = fit_har_vix(X_tr, y, rv, X_va)
+        f, ft, info = fit_har_vix(X_tr, y, rv, tail, X_va)
     elif model == "resid_lgb":
-        f, info = fit_resid(X_tr, y, rv, fit, tail, X_va, cfg, seed)
+        f, ft, info = fit_resid(X_tr, y, rv, fit, tail, X_va, cfg, seed)
     elif model == "mlp":
-        f, info = fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed)
+        f, ft, info = fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed)
     else:
         raise ValueError(f"unknown model {model}")
+    if cfg["base"]:
+        info["base"] = cfg["base"]
     if cfg["avg_with"]:
         f = np.mean([f] + [base_va[n].to_numpy(float) for n in cfg["avg_with"]], axis=0)
+        if cfg["blend_with"]:
+            ft = np.mean([ft] + [base_tr[n].to_numpy(float)[tail] for n in cfg["avg_with"]], axis=0)
+    if cfg["blend_with"]:
+        if base_tr is None or base_va is None:
+            raise ValueError("blend_with needs base_tr and base_va")
+        bt = np.log(base_tr[cfg["blend_with"]].to_numpy(float)[tail])
+        losses = [harness.qlike(rv[tail], np.exp(w * np.log(ft) + (1 - w) * bt)) for w in cfg["blend_grid"]]
+        w = cfg["blend_grid"][int(np.argmin(losses))]
+        f = np.exp(w * np.log(f) + (1 - w) * np.log(base_va[cfg["blend_with"]].to_numpy(float)))
+        info["w"] = w
     return f, info

@@ -23,6 +23,7 @@ ledger = root / "DONOTCOMMIT" / "trials.tsv"
 LEDGER_COLS = ["trial", "hypothesis", "code_hash", "config_hash", "fold_qlike", "pooled_qlike", "interval", "runtime_s", "seed", "status", "note"]
 TABLE_COLS = ["fold", "n_rows", "n_dates", "qlike", "rel_pct vs {ref}", "lo_pct", "hi_pct", "dm_t", "dm_p", "log_mse", "spearman", "sqrt_mae"]
 FOOTER = "Rows overlap in time (five-session targets, stride 1) and share market dates across 50 tickers, so independent evidence is far smaller than n_rows."
+NESTED_FOOTER = "46 holdout tickers over development dates: shares market dates with development and with the 2020 diagnosis, cross-sectional generalization only. Rows overlap in time, independent evidence is far smaller than n_rows."
 STAT_KEYS = ["qlike", "rel_pct", "lo_pct", "hi_pct", "dm_t", "dm_p", "log_mse", "spearman", "sqrt_mae"]
 FMT = ["{:.6f}", "{:.2f}", "{:.2f}", "{:.2f}", "{:.2f}", "{:.4f}", "{:.5f}", "{:.4f}", "{:.6f}"]
 TIMEOUT = 600
@@ -85,12 +86,16 @@ def eval_rows(frames, col, ref=None):
     return rows
 
 
-def table_md(rows, ref="har_pooled"):
+def table_md(rows, ref="har_pooled", footer=FOOTER):
     out = ["| " + " | ".join(c.format(ref=ref) for c in TABLE_COLS) + " |", "|" + "---|" * len(TABLE_COLS)]
     for r in rows:
         cells = [r["fold"], str(r["n_rows"]), str(r["n_dates"])] + [fm.format(r[j]) for fm, j in zip(FMT, STAT_KEYS)]
         out.append("| " + " | ".join(cells) + " |")
-    return "\n".join(out) + "\n\n" + FOOTER + "\n"
+    return "\n".join(out) + "\n\n" + footer + "\n"
+
+
+def both_md(name, rows, rows_g, footer=FOOTER):
+    return f"# {name}\n\n## vs har_pooled\n\n{table_md(rows, footer=footer)}\n## vs garch\n\n{table_md(rows_g, 'garch', footer)}"
 
 
 def summary(rows):
@@ -121,6 +126,36 @@ def judge(rows, chain, name, overrides):
 
 def info_note(info):
     return ",".join(f"{y}:" + "/".join(f"{k}={v}" for k, v in d.items()) for y, d in info.items())
+
+
+def nested_pass(rows, rows_g):
+    wins = sum(r["rel_pct"] < 0 for r in rows_g if r["fold"] != "pooled")
+    return wins, bool(wins >= 4 and rows_g[-1]["hi_pct"] < 0 and rows[-1]["hi_pct"] < 0)
+
+
+def load_bases(year, panel, tr, va, cfg):
+    tp = runs / "bases" / f"train_{year}.parquet"
+    vp = runs / "bases" / f"val_{year}.parquet"
+    if tp.exists() and vp.exists():
+        return pd.read_parquet(tp).loc[panel.index[tr]], pd.read_parquet(vp).loc[panel.index[va]]
+    if cfg.get("base") or cfg.get("blend_with"):
+        raise FileNotFoundError(f"missing {tp} or {vp}, run the bases subcommand first")
+    return None, pd.read_parquet(runs / "baselines" / f"forecasts_{year}.parquet").loc[panel.index[va], ["har_pooled", "garch"]]
+
+
+def cmd_bases(args):
+    wide, panel, ext = load()
+    out = runs / "bases"
+    out.mkdir(parents=True, exist_ok=True)
+    for year, tr, va in [f for f in harness.folds(panel) if f[0] in args.folds]:
+        n = len(harness.garch_bad)
+        b_tr, b_va = harness.bases(wide, panel, tr, va)
+        b_tr.to_parquet(out / f"train_{year}.parquet")
+        b_va.to_parquet(out / f"val_{year}.parquet")
+        with open(out / "garch_log.txt", "a", encoding="utf-8") as f:
+            f.write("".join(f"{y} {t}\n" for y, t in harness.garch_bad[n:]))
+        print(f"fold {year}: {len(b_tr)} train rows, {len(b_va)} val rows", flush=True)
+    print(f"wrote {out}")
 
 
 def cmd_baselines(args):
@@ -164,19 +199,70 @@ def cmd_child(args):
     frames = {}
     info = {}
     for year, tr, va in [f for f in harness.folds(panel) if f[0] in args.folds]:
-        base = pd.read_parquet(runs / "baselines" / f"forecasts_{year}.parquet").loc[panel.index[va], ["har_pooled", "garch"]]
-        f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X[va], cfg, args.seed, base)
+        base_tr, base_va = load_bases(year, panel, tr, va, cfg)
+        f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X[va], cfg, args.seed, base_va=base_va, base_tr=base_tr)
         df = pd.DataFrame({"rv_fwd": rv[va], "cand": f}, index=panel.index[va])
         df.to_parquet(out / f"forecasts_{year}.parquet")
-        df[["har_pooled", "garch"]] = base.to_numpy()
+        df[["har_pooled", "garch"]] = base_va[["har_pooled", "garch"]].to_numpy()
         frames[year] = df
         print(f"fold {year}: {info[str(year)]}", flush=True)
     rows = eval_rows(frames, "cand", "har_pooled")
     rows_g = eval_rows(frames, "cand", "garch")
     (out / "metrics.json").write_text(json.dumps({"rows": rows, "rows_garch": rows_g, "info": info}, indent=2, default=lambda o: o.item()) + "\n")
-    (out / "table.md").write_text(f"# {args.name}\n\n## vs har_pooled\n\n{table_md(rows)}\n## vs garch\n\n{table_md(rows_g, 'garch')}", encoding="utf-8")
+    (out / "table.md").write_text(both_md(args.name, rows, rows_g), encoding="utf-8")
     print(table_md(rows))
     print(table_md(rows_g, "garch"))
+
+
+def cmd_nested(args):
+    os.environ["VOLRISK_HOLDOUT_DEV"] = "1"
+    out = runs / "nested_holdout" / args.name
+    if out.exists():
+        sys.exit(f"{out} exists")
+    for year in args.folds:
+        if not (runs / "bases" / f"train_{year}.parquet").exists():
+            raise FileNotFoundError(f"missing bases for {year}, run the bases subcommand first")
+    t0 = time.time()
+    overrides = parse_sets(args.sets)
+    cfg = candidate.merge(candidate.CONFIG, overrides)
+    cols = candidate.columns(cfg)
+    wide, panel, ext = load()
+    X = candidate.features(wide, ext, panel, root / "data" / "events" / "events.parquet")[cols]
+    y = panel["y"].to_numpy()
+    rv = panel["rv_fwd"].to_numpy()
+    dates = panel.index.get_level_values("date")
+    wide_h = harness.load_holdout_dev(root / "data" / "prices" / "holdout" / "raw.parquet", wide["close"].index)
+    panel_h = harness.dev_panel(harness.build_panel(wide_h))
+    X_h = candidate.features(wide_h, ext, panel_h, root / "data" / "events" / "holdout_events.parquet", market_wide=wide)[cols]
+    both = pd.concat([panel, panel_h])
+    tr50 = {year: tr for year, tr, _ in harness.folds(panel, args.folds)}
+    out.mkdir(parents=True)
+    (out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    frames = {}
+    info = {}
+    for year, tr_h, va_h in harness.folds(panel_h, args.folds):
+        tr = tr50[year]
+        fc = harness.run_baselines(wide_h, panel_h, tr_h, va_h)
+        fc["lgb_har"] = harness.bl_lgb_har(both, np.r_[tr, np.zeros(len(panel_h), bool)], np.r_[np.zeros(len(panel), bool), va_h])
+        base_tr = pd.read_parquet(runs / "bases" / f"train_{year}.parquet").loc[panel.index[tr]]
+        base_va = harness.bases(wide_h, panel_h, tr_h, va_h)[1]
+        f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X_h[va_h], cfg, args.seed, base_va=base_va, base_tr=base_tr)
+        df = pd.concat([pd.DataFrame({"rv_fwd": panel_h["rv_fwd"].to_numpy()[va_h], "cand": f}, index=panel_h.index[va_h]), fc], axis=1)
+        df.to_parquet(out / f"forecasts_{year}.parquet")
+        frames[year] = df
+        print(f"fold {year}: {info[str(year)]}", flush=True)
+    rows = eval_rows(frames, "cand", "har_pooled")
+    rows_g = eval_rows(frames, "cand", "garch")
+    wins, ok = nested_pass(rows, rows_g)
+    (out / "metrics.json").write_text(json.dumps({"rows": rows, "rows_garch": rows_g, "info": info, "wins_vs_garch": int(wins), "pass": ok}, indent=2, default=lambda o: o.item()) + "\n")
+    (out / "table.md").write_text(both_md(args.name, rows, rows_g, NESTED_FOOTER), encoding="utf-8")
+    g = rows_g[-1]
+    fq, pq, iv = summary(rows)
+    note = f"head={git_head()} chain=nested_holdout vs_garch={g['rel_pct']:.2f} [{g['lo_pct']:.2f},{g['hi_pct']:.2f}] wins_vs_garch={wins} pass={str(ok).lower()} info={info_note(info)}"
+    append_ledger(ledger, {"trial": args.name, "hypothesis": args.hypothesis, "code_hash": code_hash(), "config_hash": config_hash(cfg), "fold_qlike": fq, "pooled_qlike": pq, "interval": iv, "runtime_s": round(time.time() - t0, 1), "seed": args.seed, "status": "nested", "note": note})
+    print(table_md(rows, footer=NESTED_FOOTER))
+    print(table_md(rows_g, "garch", NESTED_FOOTER))
+    print(f"{args.name}: pass={str(ok).lower()} wins_vs_garch={wins}")
 
 
 def cmd_trial(args):
@@ -220,6 +306,14 @@ if __name__ == "__main__":
     b = sub.add_parser("baselines")
     b.add_argument("--folds", type=int, nargs="+", default=harness.FOLD_YEARS)
     b.add_argument("--note", default="")
+    bs = sub.add_parser("bases")
+    bs.add_argument("--folds", type=int, nargs="+", default=harness.FOLD_YEARS)
+    n = sub.add_parser("nested_holdout")
+    n.add_argument("--name", required=True)
+    n.add_argument("--hypothesis", required=True)
+    n.add_argument("--folds", type=int, nargs="+", default=harness.FOLD_YEARS)
+    n.add_argument("--seed", type=int, default=0)
+    n.add_argument("--set", dest="sets", action="append", default=[])
     t = sub.add_parser("trial")
     t.add_argument("--name", required=True)
     t.add_argument("--hypothesis", required=True)
@@ -233,4 +327,4 @@ if __name__ == "__main__":
     c.add_argument("--folds", type=int, nargs="+", default=harness.FOLD_YEARS)
     c.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
-    {"baselines": cmd_baselines, "trial": cmd_trial, "_trial_child": cmd_child}[args.cmd](args)
+    {"baselines": cmd_baselines, "bases": cmd_bases, "trial": cmd_trial, "nested_holdout": cmd_nested, "_trial_child": cmd_child}[args.cmd](args)

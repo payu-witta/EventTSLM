@@ -3,7 +3,11 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+import pandas as pd
 import pytest
+from pipeline.data import sessions
+from volrisk import harness
 
 
 def load(name, file):
@@ -181,3 +185,189 @@ def test_random_draws_merge_into_real_config(rv):
     for o in rs.draw(30):
         cfg = rv.candidate.merge(rv.candidate.CONFIG, o)
         assert len(rv.candidate.columns(cfg)) >= 2
+
+
+def test_v3_draw_deterministic_and_registered():
+    rs = load("random_search", "random_search.py")
+    a = rs.draw(60, 2027, "v3")
+    assert a == rs.draw(60, 2027, "v3")
+    assert a != rs.draw(60, 2026, "v3")
+    for o in a:
+        assert o["loss"] == "gamma"
+        assert o["base"] in [None, "garch", "ewma", "har_pooled"]
+        assert isinstance(o["base_feature"], bool) and o["blend_with"] in [None, "garch"]
+        assert "extras.ticker_id" not in o
+        assert {k for k in o if k.startswith("extras.")} == {"extras.semivar", "extras.quarticity", "extras.to_er_est"}
+        assert sum(o[f"groups.{g}"] for g in rs.GROUPS) >= 2
+        assert o["params.num_leaves"] in [7, 15, 31, 63]
+        for k, v in rs.GRID3.items():
+            assert o[k] in v
+        json.dumps(o)
+    assert {o["base"] for o in a} == {None, "garch", "ewma", "har_pooled"}
+    assert {o["blend_with"] for o in a} == {None, "garch"}
+
+
+def test_v3_draw_merges_and_round_trips(rv, tmp_path):
+    rs = load("random_search", "random_search.py")
+    for o in rs.draw(30, 2027, "v3"):
+        cfg = rv.candidate.merge(rv.candidate.CONFIG, o)
+        assert cfg["base"] == o["base"] and cfg["blend_with"] == o["blend_with"] and cfg["loss"] == "gamma"
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps(cfg))
+        assert json.loads(path.read_text()) == cfg
+        assert rv.parse_sets([f"{k}={json.dumps(v)}" for k, v in o.items()]) == o
+
+
+def test_v3_dry_run_names_and_file(tmp_path, monkeypatch):
+    rs = load("random_search", "random_search.py")
+    monkeypatch.setattr(rs, "root", tmp_path)
+    monkeypatch.setattr(rs.sys, "argv", ["random_search.py", "--grid", "v3", "--seed", "2027", "--chain", "random3", "--prefix", "q", "--n", "3", "--dry-run"])
+    rs.main()
+    cfgs = json.loads((tmp_path / "runs" / "volrisk" / "random_configs_v3.json").read_text())
+    assert [c["name"] for c in cfgs] == ["q001", "q002", "q003"]
+    assert [c["overrides"] for c in cfgs] == rs.draw(3, 2027, "v3")
+
+
+def test_v3_search_passes_chain_to_runner(tmp_path, monkeypatch):
+    rs = load("random_search", "random_search.py")
+    monkeypatch.setattr(rs, "root", tmp_path)
+    monkeypatch.setattr(rs.sys, "argv", ["random_search.py", "--grid", "v3", "--chain", "random3", "--prefix", "q", "--n", "2"])
+    cmds = []
+    monkeypatch.setattr(rs.subprocess, "run", lambda cmd, **kw: cmds.append(cmd) or SimpleNamespace(returncode=0))
+    rs.main()
+    assert len(cmds) == 2
+    c = cmds[0]
+    assert c[c.index("--name") + 1] == "q001" and c[c.index("--chain") + 1] == "random3"
+    assert any(x.startswith("base=") for x in c) and "loss=\"gamma\"" in c
+
+
+def test_nested_pass_rule(rv):
+    def rows(rel, hi):
+        r = [{"fold": str(y), "rel_pct": v} for y, v in zip(range(2017, 2022), rel)]
+        return r + [{"fold": "pooled", "rel_pct": sum(rel) / 5, "hi_pct": hi}]
+
+    assert rv.nested_pass(rows([0] * 5, -1.0), rows([-1, -1, -1, -1, 2], -0.5)) == (4, True)
+    assert rv.nested_pass(rows([0] * 5, -1.0), rows([-1, -1, -1, 1, 2], -0.5)) == (3, False)
+    assert rv.nested_pass(rows([0] * 5, -1.0), rows([-1] * 5, 0.2)) == (5, False)
+    assert rv.nested_pass(rows([0] * 5, 0.1), rows([-1] * 5, -0.5)) == (5, False)
+
+
+def frame(idx, cols):
+    return pd.DataFrame({c: np.linspace(0.5, 2, len(idx)) for c in cols}, index=idx)
+
+
+def small_panel():
+    idx = pd.MultiIndex.from_product([pd.date_range("2017-01-02", periods=3), ["A", "B"]], names=["date", "ticker"])
+    tr = np.array([True] * 4 + [False] * 2)
+    return pd.DataFrame({"x": range(6)}, index=idx), tr, ~tr
+
+
+def test_bases_writes_cache_and_logs(rv, tmp_path, monkeypatch):
+    panel, tr, va = small_panel()
+
+    def fake(wide, p, train, val):
+        harness.garch_bad.append((2017, "B"))
+        return frame(p.index[train], ["garch", "ewma", "har_pooled"]), frame(p.index[val], ["garch", "ewma", "har_pooled"])
+
+    monkeypatch.setattr(harness, "bases", fake, raising=False)
+    monkeypatch.setattr(harness, "garch_bad", [])
+    monkeypatch.setattr(harness, "folds", lambda p: [(2017, tr, va)])
+    monkeypatch.setattr(rv, "load", lambda: (None, panel, None))
+    rv.cmd_bases(SimpleNamespace(folds=[2017]))
+    assert len(pd.read_parquet(tmp_path / "bases" / "train_2017.parquet")) == 4
+    assert len(pd.read_parquet(tmp_path / "bases" / "val_2017.parquet")) == 2
+    assert (tmp_path / "bases" / "garch_log.txt").read_text() == "2017 B\n"
+
+
+def test_load_bases_cache_missing_and_fallback(rv, tmp_path):
+    panel, tr, va = small_panel()
+    idx = panel.index
+    cfg = {"base": "garch", "blend_with": None}
+    with pytest.raises(FileNotFoundError, match="bases subcommand"):
+        rv.load_bases(2017, panel, tr, va, cfg)
+    with pytest.raises(FileNotFoundError):
+        rv.load_bases(2017, panel, tr, va, {"base": None, "blend_with": "garch"})
+    (tmp_path / "baselines").mkdir()
+    frame(idx[va], ["har_pooled", "garch", "ewma"]).assign(rv_fwd=1.0).to_parquet(tmp_path / "baselines" / "forecasts_2017.parquet")
+    b_tr, b_va = rv.load_bases(2017, panel, tr, va, {"base": None, "blend_with": None})
+    assert b_tr is None and list(b_va.columns) == ["har_pooled", "garch"] and len(b_va) == 2
+    (tmp_path / "bases").mkdir()
+    frame(idx[tr], ["garch", "ewma", "har_pooled"]).to_parquet(tmp_path / "bases" / "train_2017.parquet")
+    frame(idx[va], ["garch", "ewma", "har_pooled"]).to_parquet(tmp_path / "bases" / "val_2017.parquet")
+    b_tr, b_va = rv.load_bases(2017, panel, tr, va, cfg)
+    assert b_tr.index.equals(idx[tr]) and b_va.index.equals(idx[va])
+
+
+def nested_args(**kw):
+    return SimpleNamespace(**({"name": "n1", "hypothesis": "h", "folds": [2018], "seed": 0, "sets": []} | kw))
+
+
+def test_nested_refuses_existing_folder_and_missing_bases(rv, tmp_path, monkeypatch):
+    monkeypatch.setenv("VOLRISK_HOLDOUT_DEV", "0")
+    monkeypatch.setattr(rv, "load", lambda: pytest.fail("loaded data before the checks"))
+    (tmp_path / "nested_holdout" / "n1").mkdir(parents=True)
+    with pytest.raises(SystemExit, match="exists"):
+        rv.cmd_nested(nested_args())
+    with pytest.raises(FileNotFoundError, match="bases subcommand"):
+        rv.cmd_nested(nested_args(name="n2"))
+    assert not (tmp_path / "nested_holdout" / "n2").exists()
+
+
+def toy_wide(tickers, seed):
+    idx = sessions("2015-01-02", "2018-12-31")
+    close = pd.DataFrame(100 * np.exp(np.cumsum(np.random.default_rng(seed).normal(0, 0.01, (len(idx), len(tickers))), axis=0)), index=idx, columns=tickers)
+    return {"aclose": close, "close": close}
+
+
+def test_nested_flow_with_stubs(rv, tmp_path, monkeypatch):
+    monkeypatch.setenv("VOLRISK_HOLDOUT_DEV", "0")
+    wide, wide_h = toy_wide(["AAA", "BBB", "CCC"], 0), toy_wide(["HHH", "III"], 1)
+    panel, panel_h = harness.build_panel(wide), harness.build_panel(wide_h)
+    tr50 = harness.folds(panel, [2018])[0][1]
+    (tmp_path / "bases").mkdir()
+    frame(panel.index[tr50], ["garch", "ewma", "har_pooled"]).to_parquet(tmp_path / "bases" / "train_2018.parquet")
+    calls = {}
+
+    def baselines(w, p, train, val):
+        return pd.DataFrame({c: p["rv5"].to_numpy()[val] * (1 + i / 10) + 1e-4 for i, c in enumerate(harness.COLS)}, index=p.index[val])
+
+    def holdout(path, index):
+        assert index.equals(wide["close"].index) and Path(path).name == "raw.parquet"
+        assert harness.os.environ["VOLRISK_HOLDOUT_DEV"] == "1"
+        return wide_h
+
+    def feats(w, ext, p, events, market_wide=None):
+        calls.setdefault("events", []).append((Path(events).name, market_wide is wide))
+        return p[["lrv1", "lrv5", "lrv22"]]
+
+    def fit(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None):
+        calls["fit"] = (len(X_tr), len(X_va), list(X_va.index.get_level_values("ticker").unique()), len(base_tr), len(base_va))
+        return np.full(len(X_va), 0.02), {"best_iter": 7}
+
+    monkeypatch.setattr(harness, "load_holdout_dev", holdout)
+    monkeypatch.setattr(harness, "run_baselines", baselines)
+    monkeypatch.setattr(harness, "bases", lambda w, p, train, val: (None, frame(p.index[val], ["garch", "ewma", "har_pooled"])), raising=False)
+    monkeypatch.setattr(rv, "load", lambda: (wide, panel, None))
+    monkeypatch.setattr(rv, "ledger", tmp_path / "trials.tsv")
+    monkeypatch.setattr(rv, "git_head", lambda: "abc1234")
+    monkeypatch.setattr(rv, "code_hash", lambda: "c0de")
+    monkeypatch.setattr(rv, "candidate", SimpleNamespace(CONFIG=rv.candidate.CONFIG, merge=rv.candidate.merge, columns=lambda cfg: ["lrv1", "lrv5", "lrv22"], features=feats, fit_predict=fit))
+    rv.cmd_nested(nested_args(sets=["params.num_leaves=7"]))
+    out = tmp_path / "nested_holdout" / "n1"
+    df = pd.read_parquet(out / "forecasts_2018.parquet")
+    assert list(df.columns) == ["rv_fwd", "cand"] + harness.COLS
+    assert set(df.index.get_level_values("ticker")) == {"HHH", "III"} and (df.index.get_level_values("date").year == 2018).all()
+    assert (df["lgb_har"] > 0).all() and np.isfinite(df.to_numpy()).all()
+    n_tr = int(tr50.sum())
+    assert calls["fit"] == (n_tr, len(df), ["HHH", "III"], n_tr, len(df))
+    assert calls["events"] == [("events.parquet", False), ("holdout_events.parquet", True)]
+    assert json.loads((out / "config.json").read_text())["params"]["num_leaves"] == 7
+    m = json.loads((out / "metrics.json").read_text())
+    assert m["pass"] is False and m["info"] == {"2018": {"best_iter": 7}} and len(m["rows_garch"]) == 2
+    md = (out / "table.md").read_text()
+    assert "## vs garch" in md and "cross-sectional generalization only" in md
+    tsv = [r.split("\t") for r in (tmp_path / "trials.tsv").read_text().splitlines()]
+    row = dict(zip(tsv[0], tsv[1]))
+    assert row["trial"] == "n1" and row["status"] == "nested" and "chain=nested_holdout" in row["note"] and "pass=false" in row["note"]
+    with pytest.raises(SystemExit):
+        rv.cmd_nested(nested_args())
