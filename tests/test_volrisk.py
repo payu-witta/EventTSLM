@@ -1,3 +1,5 @@
+import importlib
+import inspect
 import numpy as np
 import pandas as pd
 import pytest
@@ -250,6 +252,54 @@ def test_load_holdout_guard(tmp_path, close, monkeypatch):
     out = h.load_holdout(str(path))
     assert sorted(out) == sorted(h.load_wide(str(path)))
     assert list(out["aclose"].columns) == ["AAA", "MMM", "ZZZ"]
+
+
+def test_horizon_env_rescales_everything(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOLRISK_H", "22")
+    importlib.reload(h)
+    try:
+        idx = sessions("2015-01-02", "2021-12-31")
+        w = toy_wide(tmp_path, sim_close(idx, ["AAA", "BBB"], seed=3))
+        panel = h.build_panel(w)
+        n = len(idx)
+        assert h.H == 22 and h.HSUF == "_h22"
+        assert h.EPS == pytest.approx(4.4e-6)
+        r = np.log(w["aclose"] / w["aclose"].shift(1))
+        for t in ["AAA", "BBB"]:
+            r2 = r[t].to_numpy() ** 2
+            s = r2[1]
+            ew = {1: s}
+            for i in range(2, n):
+                s = h.LAMBDA * s + (1 - h.LAMBDA) * r2[i]
+                ew[i] = s
+            for p in [h.WARMUP, 600, 1200, n - 23]:
+                row = panel.loc[(idx[p], t)]
+                np.testing.assert_allclose(row["rv_fwd"], r2[p + 1 : p + 23].sum())
+                np.testing.assert_allclose(row["y"], np.log(r2[p + 1 : p + 23].sum() + 4.4e-6))
+                np.testing.assert_allclose(row["rv5"], 22 / 5 * r2[p - 4 : p + 1].sum())
+                np.testing.assert_allclose(row["rv22_5"], r2[p - 21 : p + 1].sum())
+                np.testing.assert_allclose(row["ewma5"], 22 * ew[p])
+                np.testing.assert_allclose(row["lrv1"], np.log(22 * r2[p] + 4.4e-6))
+                np.testing.assert_allclose(row["lrv5"], np.log(22 / 5 * r2[p - 4 : p + 1].sum() + 4.4e-6))
+                np.testing.assert_allclose(row["lrv22"], np.log(r2[p - 21 : p + 1].sum() + 4.4e-6))
+                assert row["tend"] == idx[p + 22]
+        assert panel["pos"].max() == n - 23
+        dev = h.dev_panel(panel)
+        assert (dev["tend"] < pd.Timestamp(h.DEV_END)).all()
+        dates = dev.index.get_level_values("date").unique().sort_values()
+        for y, tr, va in h.folds(dev, [2019, 2021]):
+            first = idx.get_loc(idx[idx.searchsorted(pd.Timestamp(year=y, month=1, day=1))])
+            assert dev["pos"][tr].max() == first - 23
+            d = dev.index.get_level_values("date")[tr]
+            fit, tail = h.inner_split(d, dates)
+            assert len(d[tail].unique()) == 252
+            assert dev["pos"][tr][fit].max() == dev["pos"][tr][tail].min() - 23
+        assert inspect.signature(h.block_bootstrap).parameters["block"].default == 44
+        assert inspect.signature(h.dm_test).parameters["lags"].default == 22
+    finally:
+        monkeypatch.delenv("VOLRISK_H")
+        importlib.reload(h)
+    assert h.H == 5 and h.HSUF == "" and h.EPS == 1e-6
 
 
 def test_folds_raise_on_empty(wide):

@@ -68,11 +68,11 @@ def tiny_prices():
     return pd.DataFrame({"close": [1.0, 2.0], "adj_close": [1.0, 2.0]})
 
 
-def expected(names):
-    return VFILES + OTHER + [f"runs/volrisk/frozen/config_{n}.json" for n in names] + DATA
+def expected(names, suf=""):
+    return VFILES + OTHER + [f"runs/volrisk/frozen{suf}/config_{n}.json" for n in names] + DATA
 
 
-def lay(root, cfgs):
+def lay(root, cfgs, suf=""):
     for f in VFILES + OTHER + DATA:
         p = root / f
         if p.exists():
@@ -83,20 +83,20 @@ def lay(root, cfgs):
         else:
             p.write_text(f"dummy {f}\n")
     for n, cfg in cfgs.items():
-        p = root / "runs" / "volrisk" / "trials" / n / "config.json"
+        p = root / "runs" / "volrisk" / f"trials{suf}" / n / "config.json"
         p.parent.mkdir(parents=True)
         p.write_text(json.dumps(cfg, indent=2) + "\n")
 
 
-def hashes_path(root):
-    return root / "runs" / "volrisk" / "frozen" / "hashes.json"
+def hashes_path(root, suf=""):
+    return root / "runs" / "volrisk" / f"frozen{suf}" / "hashes.json"
 
 
-def authorize(root, text=None):
-    hp = hashes_path(root)
+def authorize(root, text=None, suf=""):
+    hp = hashes_path(root, suf)
     head = json.loads(hp.read_text())["head"]
     pins = f"head={head}\nhashes_sha256={hashlib.sha256(hp.read_bytes()).hexdigest()}\n"
-    p = root / "DONOTCOMMIT" / "confirmation_authorized.txt"
+    p = root / "DONOTCOMMIT" / f"confirmation_authorized{suf}.txt"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text("The Lead authorizes the single confirmation read.\n" + pins if text is None else text)
 
@@ -181,7 +181,7 @@ def test_freeze_writes_hashes_and_all_configs(env):
         assert (out / f"config_{n}.json").read_bytes() == (root / "runs" / "volrisk" / "trials" / n / "config.json").read_bytes()
     meta = json.loads(hashes_path(root).read_text())
     assert meta["trial"] == "u030" and meta["secondaries"] == ["u009", "q028"]
-    assert meta["head"] == HEAD and meta["utc"].endswith("+00:00")
+    assert meta["head"] == HEAD and meta["utc"].endswith("+00:00") and meta["horizon"] == 5
     assert list(meta["files"]) == expected(TRIO)
     for f, h in meta["files"].items():
         assert h == hashlib.sha256((root / f).read_bytes()).hexdigest()
@@ -391,6 +391,63 @@ def test_lock_is_written_before_any_computation(env, monkeypatch):
     refused(sc, "confirmation already read")
 
 
+def set_h(monkeypatch, h):
+    monkeypatch.setattr(harness, "H", h)
+    monkeypatch.setattr(harness, "HSUF", "" if h == 5 else f"_h{h}")
+
+
+def test_horizon_22_paths_carry_the_suffix(env, monkeypatch):
+    fz, sc, root, state = env
+    set_h(monkeypatch, 22)
+    cfgs = {"u030": CFG, "u009": CFG}
+    lay(root, cfgs, "_h22")
+    fz.main("u030", ["u009"])
+    runs = root / "runs" / "volrisk"
+    assert (runs / "frozen_h22").is_dir() and not (runs / "frozen").exists()
+    meta = json.loads(hashes_path(root, "_h22").read_text())
+    assert meta["horizon"] == 22 and list(meta["files"]) == expected(list(cfgs), "_h22")
+    authorize(root, suf="_h22")
+    seen = []
+
+    def spy(*a, **k):
+        seen.append(sorted(p.name for p in runs.iterdir() if p.name.startswith("confirmation")))
+        raise Stop
+
+    monkeypatch.setattr(sc.harness, "load_wide", spy)
+    with pytest.raises(Stop):
+        sc.main()
+    assert seen == [["confirmation_h22"]] and (runs / "confirmation_h22" / "lock").is_file()
+    refused(sc, "confirmation already read")
+
+
+def test_horizon_22_ignores_the_default_authorization(env, monkeypatch):
+    fz, sc, root, state = env
+    set_h(monkeypatch, 22)
+    lay(root, {"u030": CFG}, "_h22")
+    fz.main("u030", [])
+    authorize(root, suf="_h22")
+    (root / "DONOTCOMMIT" / "confirmation_authorized_h22.txt").rename(root / "DONOTCOMMIT" / "confirmation_authorized.txt")
+    no_compute(monkeypatch, sc)
+    refused(sc, "not authorized")
+    assert not (root / "runs" / "volrisk" / "confirmation_h22").exists()
+
+
+@pytest.mark.parametrize("frozen_h,edited", [(5, 22), (22, 5)])
+def test_horizon_mismatch_refuses(env, monkeypatch, frozen_h, edited):
+    fz, sc, root, state = env
+    set_h(monkeypatch, frozen_h)
+    suf = "" if frozen_h == 5 else "_h22"
+    lay(root, {"u030": CFG}, suf)
+    fz.main("u030", [])
+    meta = json.loads(hashes_path(root, suf).read_text())
+    meta["horizon"] = edited
+    hashes_path(root, suf).write_text(json.dumps(meta, indent=2) + "\n")
+    authorize(root, suf=suf)
+    no_compute(monkeypatch, sc)
+    refused(sc, "horizon mismatch")
+    assert not (root / "runs" / "volrisk" / f"confirmation{suf}").exists()
+
+
 def test_script_refuses_arguments(tmp_path):
     p = subprocess.run([sys.executable, str(SCRIPTS / "score_confirmation.py"), "extra"], cwd=tmp_path, capture_output=True, text=True)
     assert p.returncode != 0 and "no arguments accepted" in p.stderr
@@ -468,6 +525,7 @@ def test_end_to_end_three_configs_on_toy_universes(toy, monkeypatch, capsys):
         assert set(fit["base_va"].index.get_level_values("ticker")) == set(HOLD)
 
     res = json.loads((conf / "results.json").read_text())
+    assert res["horizon"] == 5
     assert res["primary"] == "u030" and res["secondaries"] == ["u009", "q028"] and res["head"] == HEAD
     assert set(res["config_hashes"]) == set(TRIO)
     assert res["tickers"] == {"dev50": 3, "holdout": 2, "holdout_folds": 2}

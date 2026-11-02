@@ -8,8 +8,9 @@ from arch import arch_model
 from scipy.stats import norm
 from pipeline.data import sessions
 
-EPS = 1e-6
-H = 5
+H = int(os.environ.get("VOLRISK_H", "5"))
+HSUF = "" if H == 5 else f"_h{H}"
+EPS = 1e-6 * H / 5
 WARMUP = 252
 DEV_END = "2022-01-03"
 FOLD_YEARS = [2017, 2018, 2019, 2020, 2021]
@@ -63,13 +64,12 @@ def build_panel(wide):
     r2 = r**2
     idx = r.index
     n = len(idx)
-    s5 = r2.rolling(5).sum()
     cols = {
         "r": r,
-        "rv_fwd": s5.shift(-H),
-        "rv5": s5,
-        "rv22_5": r2.rolling(22).sum() * (5 / 22),
-        "ewma5": 5 * r2.ewm(alpha=1 - LAMBDA, adjust=False).mean()
+        "rv_fwd": r2.rolling(H).sum().shift(-H),
+        "rv5": r2.rolling(5).sum() * (H / 5),
+        "rv22_5": r2.rolling(22).sum() * (H / 22),
+        "ewma5": H * r2.ewm(alpha=1 - LAMBDA, adjust=False).mean()
     }
     pos = np.arange(n)
     keep = (pos >= WARMUP) & (pos + H < n)
@@ -78,7 +78,7 @@ def build_panel(wide):
     mi = pd.MultiIndex.from_product([idx[keep], r.columns], names=["date", "ticker"])
     panel = pd.DataFrame({c: v.to_numpy()[keep].ravel() for c, v in cols.items()}, index=mi)
     panel["y"] = np.log(panel["rv_fwd"] + EPS)
-    panel["lrv1"] = np.log(5 * panel["r"] ** 2 + EPS)
+    panel["lrv1"] = np.log(H * panel["r"] ** 2 + EPS)
     panel["lrv5"] = np.log(panel["rv5"] + EPS)
     panel["lrv22"] = np.log(panel["rv22_5"] + EPS)
     panel["tend"] = np.repeat(tend[keep], r.shape[1])
@@ -285,7 +285,7 @@ def run_baselines(wide, panel, train, val):
     return pd.DataFrame(dict(zip(COLS, out)), index=panel.index[val])
 
 
-def block_bootstrap(delta, block=10, n=2000, seed=0):
+def block_bootstrap(delta, block=2 * H, n=2000, seed=0):
     d = np.asarray(delta, dtype=float)
     starts = np.arange(0, len(d), block)
     sums = np.add.reduceat(d, starts)
@@ -296,7 +296,7 @@ def block_bootstrap(delta, block=10, n=2000, seed=0):
     return float(lo), float(hi)
 
 
-def dm_test(delta, lags=10):
+def dm_test(delta, lags=max(10, H)):
     d = np.asarray(delta, dtype=float)
     res = sm.OLS(d, np.ones(len(d))).fit(cov_type="HAC", cov_kwds={"maxlags": lags})
     t = float(res.tvalues[0])

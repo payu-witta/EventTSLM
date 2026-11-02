@@ -57,6 +57,8 @@ def git_head():
 def append_ledger(path, row):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if harness.H != 5:
+        row = row | {"note": f"{row['note']} h={harness.H}"}
     lines = []
     if not path.exists() or path.stat().st_size == 0:
         lines.append("\t".join(LEDGER_COLS))
@@ -115,7 +117,7 @@ def keep(rows, inc):
 
 
 def judge(rows, chain, name, overrides):
-    path = runs / f"incumbent_{chain}.json"
+    path = runs / f"incumbent_{chain}{harness.HSUF}.json"
     first = not path.exists()
     ok = first or keep(rows, json.loads(path.read_text()))
     if ok:
@@ -134,18 +136,18 @@ def nested_pass(rows, rows_g):
 
 
 def load_bases(year, panel, tr, va, cfg):
-    tp = runs / "bases" / f"train_{year}.parquet"
-    vp = runs / "bases" / f"val_{year}.parquet"
+    tp = runs / f"bases{harness.HSUF}" / f"train_{year}.parquet"
+    vp = runs / f"bases{harness.HSUF}" / f"val_{year}.parquet"
     if tp.exists() and vp.exists():
         return pd.read_parquet(tp).loc[panel.index[tr]], pd.read_parquet(vp).loc[panel.index[va]]
     if cfg.get("base") or cfg.get("blend_with"):
         raise FileNotFoundError(f"missing {tp} or {vp}, run the bases subcommand first")
-    return None, pd.read_parquet(runs / "baselines" / f"forecasts_{year}.parquet").loc[panel.index[va], ["har_pooled", "garch"]]
+    return None, pd.read_parquet(runs / f"baselines{harness.HSUF}" / f"forecasts_{year}.parquet").loc[panel.index[va], ["har_pooled", "garch"]]
 
 
 def cmd_bases(args):
     wide, panel, ext = load()
-    out = runs / "bases"
+    out = runs / f"bases{harness.HSUF}"
     out.mkdir(parents=True, exist_ok=True)
     for year, tr, va in [f for f in harness.folds(panel) if f[0] in args.folds]:
         n = len(harness.garch_bad)
@@ -162,7 +164,7 @@ def cmd_baselines(args):
     t0 = time.time()
     wide, panel, ext = load()
     todo = [f for f in harness.folds(panel) if f[0] in args.folds]
-    out = runs / "baselines"
+    out = runs / f"baselines{harness.HSUF}"
     out.mkdir(parents=True, exist_ok=True)
     frames = {}
     for year, tr, va in todo:
@@ -195,7 +197,7 @@ def cmd_child(args):
     y = panel["y"].to_numpy()
     rv = panel["rv_fwd"].to_numpy()
     dates = panel.index.get_level_values("date")
-    out = runs / "trials" / args.name
+    out = runs / f"trials{harness.HSUF}" / args.name
     frames = {}
     info = {}
     for year, tr, va in [f for f in harness.folds(panel) if f[0] in args.folds]:
@@ -216,12 +218,13 @@ def cmd_child(args):
 
 def cmd_nested(args):
     os.environ["VOLRISK_HOLDOUT_DEV"] = "1"
-    out = runs / "nested_holdout" / args.name
+    out = runs / f"nested_holdout{harness.HSUF}" / args.name
     if out.exists():
         sys.exit(f"{out} exists")
     for year in args.folds:
-        if not (runs / "bases" / f"train_{year}.parquet").exists():
-            raise FileNotFoundError(f"missing bases for {year}, run the bases subcommand first")
+        tp = runs / f"bases{harness.HSUF}" / f"train_{year}.parquet"
+        if not tp.exists():
+            raise FileNotFoundError(f"missing {tp}, run the bases subcommand first")
     t0 = time.time()
     overrides = parse_sets(args.sets)
     cfg = candidate.merge(candidate.CONFIG, overrides)
@@ -244,7 +247,7 @@ def cmd_nested(args):
         tr = tr50[year]
         fc = harness.run_baselines(wide_h, panel_h, tr_h, va_h)
         fc["lgb_har"] = harness.bl_lgb_har(both, np.r_[tr, np.zeros(len(panel_h), bool)], np.r_[np.zeros(len(panel), bool), va_h])
-        base_tr = pd.read_parquet(runs / "bases" / f"train_{year}.parquet").loc[panel.index[tr]]
+        base_tr = pd.read_parquet(runs / f"bases{harness.HSUF}" / f"train_{year}.parquet").loc[panel.index[tr]]
         base_va = harness.bases(wide_h, panel_h, tr_h, va_h)[1]
         f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X_h[va_h], cfg, args.seed, base_va=base_va, base_tr=base_tr)
         df = pd.concat([pd.DataFrame({"rv_fwd": panel_h["rv_fwd"].to_numpy()[va_h], "cand": f}, index=panel_h.index[va_h]), fc], axis=1)
@@ -266,7 +269,7 @@ def cmd_nested(args):
 
 
 def cmd_trial(args):
-    out = runs / "trials" / args.name
+    out = runs / f"trials{harness.HSUF}" / args.name
     out.mkdir(parents=True)
     overrides = parse_sets(args.sets)
     cfg = candidate.merge(candidate.CONFIG, overrides)
@@ -286,7 +289,7 @@ def cmd_trial(args):
     row["runtime_s"] = round(time.time() - t0, 1)
     if err:
         (out / "crash.log").write_text(err, encoding="utf-8")
-        row |= {"status": "crash", "note": f"head={head} chain={args.chain} see runs/volrisk/trials/{args.name}/crash.log"}
+        row |= {"status": "crash", "note": f"head={head} chain={args.chain} see runs/volrisk/trials{harness.HSUF}/{args.name}/crash.log"}
         append_ledger(ledger, row)
         print(f"{args.name}: crash")
         return

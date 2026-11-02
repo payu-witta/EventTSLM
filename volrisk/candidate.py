@@ -67,7 +67,7 @@ def avg(x, w):
 
 
 def l5(x):
-    return np.log(5 * x + harness.EPS)
+    return np.log(harness.H * x + harness.EPS)
 
 
 def pk(h, l):
@@ -154,7 +154,7 @@ def features(wide, ext, panel, events_path="data/events/events.parquet", market_
         "lrs22": l5(avg(q, 22)),
         "lgap5": l5(avg(g2, 5)),
         "lgap22": l5(avg(g2, 22)),
-        "gap_share22": avg(g2, 22) / (avg(r2, 22) + harness.EPS / 5),
+        "gap_share22": avg(g2, 22) / (avg(r2, 22) + harness.EPS / harness.H),
         "r1": r,
         "r5": r.rolling(5).sum(),
         "r22": r.rolling(22).sum(),
@@ -169,7 +169,7 @@ def features(wide, ext, panel, events_path="data/events/events.parquet", market_
         "lidio252": l5(idio),
         "lvix": lvix,
         "dlvix5": lvix - lvix.shift(5),
-        "vrp22": lrv22.rsub(np.log((ext["vix_close"] / 100) ** 2 * 5 / 252 + harness.EPS), axis=0),
+        "vrp22": lrv22.rsub(np.log((ext["vix_close"] / 100) ** 2 * harness.H / 252 + harness.EPS), axis=0),
         "spx_lrv5": l5(avg(sr**2, 5)),
         "spx_lrv22": l5(avg(sr**2, 22)),
         "spx_lpk5": l5(avg(pk(ext["spx_high"], ext["spx_low"]), 5)),
@@ -190,7 +190,7 @@ def features(wide, ext, panel, events_path="data/events/events.parquet", market_
     dates = panel.index.get_level_values("date")
     out["dow"] = dates.dayofweek.to_numpy()
     out["month"] = dates.month.to_numpy()
-    out["span_days"] = (idx[rp + 5] - idx[rp + 1]).days.to_numpy() + 1
+    out["span_days"] = (idx[rp + harness.H] - idx[rp + 1]).days.to_numpy() + 1
     out["ticker_id"] = pd.Index(sorted(cols)).get_indexer(tick)
     X = pd.DataFrame(out, index=panel.index)[ALL]
     fl = [c for c in ALL if c not in FINITE]

@@ -92,7 +92,7 @@ def frame(panel, mask, base, cands):
     return df
 
 
-def prepare():
+def prepare(folds=True):
     d = root / "data"
     wide = harness.load_wide(d / "prices" / "raw.parquet")
     idx = wide["close"].index
@@ -107,8 +107,10 @@ def prepare():
     btr, bva = harness.bases(wide, panel, dv, cf)
     bva_h = harness.bases(wide_h, panel_h, dvh, cfh)[1]
     jobs = []
-    jobs.append({"axis": "dev50", "key": "2022", "pv": panel, "mv": cf, "bl": partial(harness.run_baselines, wide, panel, dv, cf), "Xa": Xf, "pa": panel, "ma": dv, "Xb": Xf[cf], "btr": btr, "bva": bva})
-    jobs.append({"axis": "holdout", "key": "2022", "pv": panel_h, "mv": cfh, "bl": partial(hold_base, wide_h, panel_h, dvh, cfh, panel, dv), "Xa": Xf, "pa": panel, "ma": dv, "Xb": Xhf[cfh], "btr": btr, "bva": bva_h})
+    jobs.append({"axis": "dev50", "key": "2022", "pv": panel, "mv": cf, "bl": partial(harness.run_baselines, wide, panel, dv, cf), "Xa": Xf, "pa": panel, "ma": dv, "Xb": Xf[cf], "btr": btr, "bva": bva, "Xt": Xf, "mt": dv})
+    jobs.append({"axis": "holdout", "key": "2022", "pv": panel_h, "mv": cfh, "bl": partial(hold_base, wide_h, panel_h, dvh, cfh, panel, dv), "Xa": Xf, "pa": panel, "ma": dv, "Xb": Xhf[cfh], "btr": btr, "bva": bva_h, "Xt": Xhf, "mt": dvh})
+    if not folds:
+        return jobs, [Xf, Xhf]
     dp = harness.dev_panel(panel)
     dh = harness.dev_panel(panel_h)
     Xd = Xf[dv]
@@ -146,7 +148,7 @@ def write_all(conf, hashes, cfgs, axes):
             fn = f"forecasts_{name}_{k}.parquet"
             df.to_parquet(conf / fn)
             forecasts[fn] = sha(conf / fn)
-    res = {"primary": names[0], "secondaries": names[1:], "head": hashes["head"], "config_hashes": {n: rv.config_hash(c) for n, c in cfgs.items()}, "frozen_files": hashes["files"], "forecasts_sha256": forecasts, "tickers": {}, "axes": {}}
+    res = {"horizon": harness.H, "primary": names[0], "secondaries": names[1:], "head": hashes["head"], "config_hashes": {n: rv.config_hash(c) for n, c in cfgs.items()}, "frozen_files": hashes["files"], "forecasts_sha256": forecasts, "tickers": {}, "axes": {}}
     md = [f"# Confirmation read of {names[0]} with secondaries {', '.join(names[1:])}\n"]
     for name, frames in axes.items():
         n = next(iter(frames.values())).index.get_level_values("ticker").nunique()
@@ -166,9 +168,10 @@ def write_all(conf, hashes, cfgs, axes):
 
 
 def main():
-    conf = root / "runs" / "volrisk" / "confirmation"
-    frozen = root / "runs" / "volrisk" / "frozen"
-    auth = root / "DONOTCOMMIT" / "confirmation_authorized.txt"
+    suf = harness.HSUF
+    conf = root / "runs" / "volrisk" / f"confirmation{suf}"
+    frozen = root / "runs" / "volrisk" / f"frozen{suf}"
+    auth = root / "DONOTCOMMIT" / f"confirmation_authorized{suf}.txt"
     if not auth.is_file():
         sys.exit("not authorized")
     text = auth.read_text().strip()
@@ -178,6 +181,8 @@ def main():
     if not hp.is_file():
         sys.exit("no frozen hashes")
     hashes = json.loads(hp.read_text())
+    if hashes.get("horizon") != harness.H:
+        sys.exit("horizon mismatch")
     if git("rev-parse", "HEAD") != hashes["head"]:
         sys.exit("head mismatch")
     if git("status", "--porcelain"):

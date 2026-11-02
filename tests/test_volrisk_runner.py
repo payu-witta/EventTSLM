@@ -1,3 +1,4 @@
+import importlib
 import importlib.util
 import json
 from pathlib import Path
@@ -140,7 +141,7 @@ def test_random_search_dry_run_writes_configs(tmp_path, monkeypatch):
     assert not called
 
 
-def run_trial(rv, tmp_path, monkeypatch, name, chain, q, fail=False):
+def run_trial(rv, tmp_path, monkeypatch, name, chain, q, fail=False, suf=""):
     monkeypatch.setattr(rv, "ledger", tmp_path / "trials.tsv")
     monkeypatch.setattr(rv, "git_head", lambda: "abc1234")
     monkeypatch.setattr(rv, "code_hash", lambda: "c0de")
@@ -148,7 +149,7 @@ def run_trial(rv, tmp_path, monkeypatch, name, chain, q, fail=False):
 
     def fake(cmd, **kw):
         seen["cmd"] = cmd
-        out = tmp_path / "trials" / name
+        out = tmp_path / f"trials{suf}" / name
         if not fail:
             g = mk_rows(q)[-1] | {"rel_pct": -1.5, "lo_pct": -2.0, "hi_pct": -1.0}
             (out / "metrics.json").write_text(json.dumps({"rows": mk_rows(q), "rows_garch": [g], "info": {"2017": {"best_iter": 5}}}))
@@ -371,3 +372,59 @@ def test_nested_flow_with_stubs(rv, tmp_path, monkeypatch):
     assert row["trial"] == "n1" and row["status"] == "nested" and "chain=nested_holdout" in row["note"] and "pass=false" in row["note"]
     with pytest.raises(SystemExit):
         rv.cmd_nested(nested_args())
+
+
+@pytest.fixture
+def h22(monkeypatch):
+    monkeypatch.setenv("VOLRISK_H", "22")
+    importlib.reload(harness)
+    yield
+    monkeypatch.delenv("VOLRISK_H")
+    importlib.reload(harness)
+
+
+def names(path):
+    return sorted(p.name for p in path.iterdir())
+
+
+def test_h5_paths_and_note_have_no_suffix(rv, tmp_path, monkeypatch):
+    assert harness.H == 5 and harness.HSUF == ""
+    _, tsv = run_trial(rv, tmp_path, monkeypatch, "t1", "agent", [0.5, 0.5, 0.5])
+    assert names(tmp_path) == ["incumbent_agent.json", "trials", "trials.tsv"]
+    assert " h=" not in dict(zip(tsv[0], tsv[1]))["note"]
+
+
+def test_h22_paths_and_note_carry_suffix(h22, rv, tmp_path, monkeypatch):
+    assert harness.H == 22 and harness.HSUF == "_h22" and rv.harness.HSUF == "_h22"
+    cmd, tsv = run_trial(rv, tmp_path, monkeypatch, "t1", "agent", [0.5, 0.5, 0.5], suf="_h22")
+    assert names(tmp_path) == ["incumbent_agent_h22.json", "trials.tsv", "trials_h22"]
+    assert (tmp_path / "trials_h22" / "t1" / "config.json").exists()
+    row = dict(zip(tsv[0], tsv[1]))
+    assert row["note"].endswith(" h=22") and row["status"] == "keep"
+    _, tsv = run_trial(rv, tmp_path, monkeypatch, "t2", "agent", [0.5, 0.5, 0.5], fail=True, suf="_h22")
+    row = dict(zip(tsv[0], tsv[2]))
+    assert row["status"] == "crash" and "runs/volrisk/trials_h22/t2/crash.log" in row["note"] and row["note"].endswith(" h=22")
+
+
+def test_h22_ledger_note_on_every_row(h22, rv, tmp_path):
+    path = tmp_path / "trials.tsv"
+    rv.append_ledger(path, {k: "x" for k in rv.LEDGER_COLS})
+    assert path.read_text().splitlines()[1].split("\t")[-1] == "x h=22"
+
+
+def test_h22_bases_and_nested_use_suffixed_dirs(h22, rv, tmp_path, monkeypatch):
+    panel, tr, va = small_panel()
+    monkeypatch.setattr(harness, "bases", lambda w, p, train, val: (frame(p.index[train], ["garch", "ewma", "har_pooled"]), frame(p.index[val], ["garch", "ewma", "har_pooled"])), raising=False)
+    monkeypatch.setattr(harness, "folds", lambda p: [(2017, tr, va)])
+    monkeypatch.setattr(rv, "load", lambda: (None, panel, None))
+    rv.cmd_bases(SimpleNamespace(folds=[2017]))
+    assert names(tmp_path) == ["bases_h22"]
+    b_tr, b_va = rv.load_bases(2017, panel, tr, va, {"base": "garch", "blend_with": None})
+    assert len(b_tr) == 4 and len(b_va) == 2
+    monkeypatch.setenv("VOLRISK_HOLDOUT_DEV", "0")
+    monkeypatch.setattr(rv, "load", lambda: pytest.fail("loaded data before the checks"))
+    (tmp_path / "nested_holdout_h22" / "n1").mkdir(parents=True)
+    with pytest.raises(SystemExit, match="nested_holdout_h22"):
+        rv.cmd_nested(nested_args())
+    with pytest.raises(FileNotFoundError, match="bases_h22"):
+        rv.cmd_nested(nested_args(name="n2"))

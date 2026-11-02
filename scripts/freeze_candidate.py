@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+from volrisk import harness
 
 OTHER = ["pipeline/data.py", "scripts/run_vol.py", "scripts/freeze_candidate.py", "scripts/score_confirmation.py"]
 DATA = ["data/prices/raw.parquet", "data/prices/holdout/raw.parquet", "data/prices/external/vix.parquet", "data/prices/external/gspc.parquet", "data/events/events.parquet", "data/events/holdout_events.parquet"]
@@ -30,7 +32,8 @@ def git(*a):
 
 def main(trial, secondaries):
     names = [trial] + secondaries
-    out = root / "runs" / "volrisk" / "frozen"
+    suf = harness.HSUF
+    out = root / "runs" / "volrisk" / f"frozen{suf}"
     if out.exists():
         sys.exit("frozen already exists")
     if len(set(names)) != len(names):
@@ -40,8 +43,8 @@ def main(trial, secondaries):
     tracked = git("ls-files", "volrisk").split()
     if not tracked:
         sys.exit("no tracked files under volrisk")
-    cfg_rel = {n: f"runs/volrisk/frozen/config_{n}.json" for n in names}
-    srcs = {cfg_rel[n]: root / "runs" / "volrisk" / "trials" / n / "config.json" for n in names}
+    cfg_rel = {n: f"runs/volrisk/frozen{suf}/config_{n}.json" for n in names}
+    srcs = {cfg_rel[n]: root / "runs" / "volrisk" / f"trials{suf}" / n / "config.json" for n in names}
     rels = tracked + OTHER + list(cfg_rel.values()) + DATA
     paths = {f: srcs.get(f, root / f) for f in rels}
     missing = [p.relative_to(root).as_posix() for p in paths.values() if not p.is_file()]
@@ -55,7 +58,7 @@ def main(trial, secondaries):
     out.mkdir(parents=True)
     for rel, src in srcs.items():
         shutil.copyfile(src, root / rel)
-    meta = {"trial": trial, "secondaries": secondaries, "head": git("rev-parse", "HEAD"), "utc": datetime.now(timezone.utc).isoformat(), "files": files}
+    meta = {"horizon": harness.H, "trial": trial, "secondaries": secondaries, "head": git("rev-parse", "HEAD"), "utc": datetime.now(timezone.utc).isoformat(), "files": files}
     (out / "hashes.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(f"froze {', '.join(names)}")
     print(f"head={meta['head']}")

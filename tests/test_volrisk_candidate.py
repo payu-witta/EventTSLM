@@ -1,3 +1,4 @@
+import importlib
 import importlib.util
 from pathlib import Path
 
@@ -106,6 +107,49 @@ def test_features_ignore_data_after_origin(toy, events):
     assert before.any() and (~before).any()
     assert_frame_equal(X[before], X2[before], rtol=1e-9, atol=1e-12)
     assert not np.allclose(X[~before]["lrv1"], X2[~before]["lrv1"])
+
+
+def test_l5_at_five_sessions_is_the_original_formula():
+    x = np.array([0.0, 1e-8, 3e-5, 0.02, 1.5])
+    assert harness.H == 5 and harness.EPS == 1e-6
+    assert np.array_equal(candidate.l5(x), np.log(5 * x + 1e-6))
+
+
+def test_horizon_22_rescales_the_variance_features(toy, filings, monkeypatch):
+    wide, ext, panel5 = toy
+    X5 = candidate.features(wide, ext, panel5, filings)
+    monkeypatch.setenv("VOLRISK_H", "22")
+    importlib.reload(harness)
+    importlib.reload(candidate)
+    try:
+        assert harness.H == 22 and harness.EPS == pytest.approx(4.4e-6)
+        panel = harness.build_panel(wide)
+        X = candidate.features(wide, ext, panel, filings)
+        k = 400
+        t = panel.index[k][1]
+        p = panel["pos"].iloc[k]
+        idx = wide["aclose"].index
+        r = np.log(wide["aclose"][t] / wide["aclose"][t].shift(1)).to_numpy()
+        g = np.log(wide["aopen"][t].to_numpy() / wide["aclose"][t].shift(1).to_numpy()) ** 2
+        assert X["lrv1"].iloc[k] == pytest.approx(np.log(22 * r[p] ** 2 + 4.4e-6))
+        assert X["lrv22"].iloc[k] == pytest.approx(np.log(22 * np.mean(r[p - 21:p + 1] ** 2) + 4.4e-6))
+        assert X["span_days"].iloc[k] == (idx[p + 22] - idx[p + 1]).days + 1
+        assert (X["span_days"] >= 30).all()
+        assert X["vrp22"].iloc[k] == pytest.approx(np.log((ext["vix_close"].iloc[p] / 100) ** 2 * 22 / 252 + 4.4e-6) - X["lrv22"].iloc[k])
+        assert X["gap_share22"].iloc[k] == pytest.approx(np.mean(g[p - 21:p + 1]) / (np.mean(r[p - 21:p + 1] ** 2) + 4.4e-6 / 22))
+        assert (X["er5_est"] == (X["to_er_est"] <= 5)).all()
+        s = X["to_er_est"].unstack("ticker")
+        e = X["er5_est"].unstack("ticker")
+        assert s.loc["2020-09-09", "BBB"] == 1 and e.loc["2020-09-09", "BBB"] == 1
+        assert s.loc["2020-09-01", "BBB"] == 6 and e.loc["2020-09-01", "BBB"] == 0
+        both = X5.index.intersection(X.index)
+        assert X5.loc[both, ["to_er_est", "er5_est", "since_er"]].equals(X.loc[both, ["to_er_est", "er5_est", "since_er"]])
+    finally:
+        monkeypatch.delenv("VOLRISK_H")
+        importlib.reload(harness)
+        importlib.reload(candidate)
+    assert harness.H == 5 and harness.EPS == 1e-6
+    assert candidate.features(wide, ext, panel5, filings).equals(X5)
 
 
 @pytest.mark.filterwarnings("ignore:divide by zero")
