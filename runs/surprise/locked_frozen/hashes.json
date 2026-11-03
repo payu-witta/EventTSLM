@@ -1,0 +1,88 @@
+{
+  "head": "4d47658f734d2c6ad683a4cbb6e11226db825eb1",
+  "written_utc": "2026-11-03T10:09:14Z",
+  "files": {
+    "surprise/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "surprise/candidate.py": "fdb8c706d9e7ac0e3e8c2af4c2be69dac9c113517428b6a5ed32421aaa7d8209",
+    "surprise/harness.py": "561658beaca2d8874226a0c55290755ab92b27d6f0d00639ea967916cabc35fe",
+    "surprise/locked.py": "e85cddb60174aa4b04361449b39318d47fe70e6aeb2ee8ace7e2e5b20deb2523",
+    "surprise/sft.py": "b5a0668878d5b3ddf9a8bf6203bf76ee178039feb1fb8194cd369ea551d0323c",
+    "surprise/tables.py": "65acf3f159ea84e13125cb872001b81ad8eee4b8efdb8a7bee554450b3478d48",
+    "surprise/text.py": "b66c23d6c58dd3e4fefd2683c9a9c2846b56d23fdfed8ce156edf7e75a0c1cca",
+    "surprise/textdata.py": "0df7c98e8d2890efa2489cd40ae14c9288aa5db74ab0e4ef3d0186c08a15c344",
+    "scripts/run_surprise.py": "2ce03dbb5f5ac933ee3f10ec8a5871dcb8ce7e8d8a9f05d1d41811b8bae13728",
+    "scripts/score_locked.py": "1866f825e6fb906b590ff95ad3c442e3c89216111360bbfbe3afd3953d7c463e",
+    "scripts/freeze_locked.py": "2add541172845522dac8022d92a4f80788b14254af25d824ed0bf992bccb1cfd",
+    "scripts/dry_locked.py": "8266c31d71ab791b7f119b799fbd1c15d65c38e38d4465f4e4cda9690b7b0144",
+    "runs/surprise/core/paper/examples.npz": "28b6fffff2ca75d9e35c556f538ecd938ef489bce85e1296f8e190c091d1ed5a",
+    "runs/surprise/core/paper/examples.parquet": "a7a2a324941f95d11c8a40cba2707fdf6c2f24b5e39d5b9ddbcd8ae2166ebc66",
+    "runs/surprise/core/paper/exclusions.json": "fcc1e14cebbce29137f59c3797d326e2f46c84156058018a8613923a231f1bf3",
+    "runs/surprise/sp500/paper/examples.npz": "18b6d966369245cb89ed3234b54ab7cefd453c56482cdf4a89166743a1ece46a",
+    "runs/surprise/sp500/paper/examples.parquet": "75888e566ffa4d445eb5b194410def7c71e3106ab8b515720fa778df696c7c5e",
+    "runs/surprise/sp500/paper/exclusions.json": "bab722301a1f4a561bfc17a5551c1c4be8739642ba051c9dfd91135c33b9da8b",
+    "runs/surprise/sp500/paper/text_bge_c16k_actual.npz": "e4f73c5ecb16c7547b18165249adbc29f0afcc52c1ed511e9b24a1923dbb2582",
+    "data/text/sp500/texts.parquet": "3e6fcd98ebae42267a6e3a93b53766d7d59499a15f58ccc4f64169668caf9f67",
+    "data/text/sp500/emb_bge_c16k.npz": "a2e36ca420c704dab036843ac261b4a12af4975bd4fd9f0912167d0571726e15",
+    "DONOTCOMMIT/protocol_v3.md": "5135d5a1087be1e27834b040cf04aae3f9d902d464ed3936aa6be34548362400",
+    "DONOTCOMMIT/freeze_contract.md": "6268eec3abc38cc228ee504f4c58f5599a1592ccd35724dc852fe7956f4e412d"
+  },
+  "model_set": {
+    "zero": [
+      0
+    ],
+    "last": [
+      0
+    ],
+    "mean_exp": [
+      0
+    ],
+    "consensus_only": [
+      0
+    ],
+    "mean8": [
+      0
+    ],
+    "ar_ols": [
+      0
+    ],
+    "ridge": [
+      0
+    ],
+    "lgbm": [
+      0
+    ],
+    "mlp": [
+      0,
+      1,
+      2
+    ],
+    "tsmixer": [
+      0,
+      1,
+      2
+    ],
+    "ridge_text": [
+      0
+    ]
+  },
+  "quarters": [
+    "2022Q1",
+    "2022Q2",
+    "2022Q3",
+    "2022Q4",
+    "2023Q1",
+    "2023Q2",
+    "2023Q3",
+    "2023Q4",
+    "2024Q1",
+    "2024Q2",
+    "2024Q3",
+    "2024Q4",
+    "2025Q1",
+    "2025Q2",
+    "2025Q3",
+    "2025Q4",
+    "2026Q1",
+    "2026Q2"
+  ]
+}
