@@ -1,4 +1,6 @@
 import hashlib
+from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -6,7 +8,7 @@ import pytest
 import torch
 
 from surprise import textdata
-from surprise.textdata import COLS, copy_raw, load_emb, reinit, save_emb, text_table
+from surprise.textdata import COLS, available_at, copy_raw, dedupe_accessions, load_emb, partial_events, reinit, save_emb, text_table, universe_paths
 
 BODY = "Quarterly release with revenue and earnings for the period."
 INDEX = ('<table summary="Document Format Files"><tr><th>h</th></tr>'
@@ -126,3 +128,54 @@ def test_reinit_clears_loaded_flags():
         p._is_hf_initialized = True
     reinit(m, init, 0)
     assert not any(p._is_hf_initialized for p in m.parameters())
+
+
+def test_universe_paths():
+    root = Path("r")
+    assert universe_paths(root, "core") == (root / "data/events/events.parquet", root / "data/events/raw/filings", root / "data/text/core")
+    assert universe_paths(root, "sp500") == (root / "data/events/extension/events.parquet", root / "data/events/extension/raw/filings", root / "data/text/sp500")
+
+
+def test_available_at_after_1730_waits_for_next_filing_day_0600():
+    assert available_at("2024-05-01 18:10:00", "2024-05-02") == datetime(2024, 5, 2, 10, 0, tzinfo=timezone.utc)
+    assert available_at("2024-05-01 16:05:00", "2024-05-01") == datetime(2024, 5, 1, 20, 5, tzinfo=timezone.utc)
+    assert available_at("2024-01-10 04:00:00", "2024-01-10") == datetime(2024, 1, 10, 11, 0, tzinfo=timezone.utc)
+
+
+def index_page(cik, accepted, filed, items, primary):
+    rows = f'<tr><td>1</td><td>d</td><td><a href="/Archives/edgar/data/{cik}/{primary}">{primary}</a></td><td>8-K</td><td>1</td></tr>'
+    return ('<span class="companyName">Co (Filer)<acronym>CIK</acronym>: '
+            f'<a href="/cgi-bin/browse-edgar?CIK={cik:010d}&amp;action=getcompany">{cik:010d}</a></span>'
+            f'<div class="infoHead">Filing Date</div><div class="info">{filed}</div><div class="infoHead">Accepted</div><div class="info">{accepted}</div>'
+            f'<div class="infoHead">Items</div><div class="info">{items}</div>'
+            f'<table summary="Document Format Files"><tr><th>h</th></tr>{rows}</table>')
+
+
+def test_partial_events_toy_folder(tmp_path):
+    raw = tmp_path / "raw"
+    ok, nodoc, noidx, other = (raw / a for a in ("0000000007-24-000001", "0000000007-24-000002", "0000000007-24-000003", "0000000099-24-000004"))
+    for d in (ok, nodoc, noidx, other):
+        d.mkdir(parents=True)
+    ok.joinpath("index.htm").write_text(index_page(7, "2024-05-01 18:10:00", "2024-05-02", "Item 2.02: Results<br />Item 9.01: Exhibits<br />", "p.htm"))
+    ok.joinpath("p.htm").write_text(PRIMARY)
+    nodoc.joinpath("index.htm").write_text(index_page(7, "2024-05-01 10:00:00", "2024-05-01", "Item 2.02: Results<br />", "q.htm"))
+    other.joinpath("index.htm").write_text(index_page(99, "2024-05-01 10:00:00", "2024-05-01", "Item 2.02: Results<br />", "r.htm"))
+    other.joinpath("r.htm").write_text(PRIMARY)
+    ev, info = partial_events(raw, {"AAA": [7]})
+    assert info == {"folders": 4, "used": 1, "skipped_no_index": 1, "skipped_no_primary": 1, "skipped_unknown_cik": 1}
+    r = ev.iloc[0]
+    assert len(ev) == 1 and r.ticker == "AAA" and r.accession == ok.name and r.cik == 7
+    assert r.available_at == pd.Timestamp("2024-05-02 10:00", tz="UTC")
+    assert r.filing_date == "2024-05-02" and r["items"] == "2.02,9.01" and r.event_type == "8-K"
+    assert r.url == "https://www.sec.gov/Archives/edgar/data/7/p.htm"
+    ok.joinpath("index.htm").write_text(index_page(7, "2024-05-01 18:10:00", "2024-05-02", "Item 2.02", "p.htm").replace("</table>", '<tr><td>2</td><td>d</td><td><a href="/ex.htm">e</a></td><td>EX-99.1</td><td>1</td></tr></table>'))
+    ok.joinpath("ex.htm").write_text(f"<p>{BODY}</p>")
+    df, _, _ = text_table(partial_events(raw, {"AAA": [7]})[0], raw, None, 20)
+    assert df.loc[0, "source"] == "exhibit" and df.loc[0, "available_ts"] == pd.Timestamp("2024-05-02 10:00", tz="UTC")
+
+
+def test_dedupe_prefers_universe_ticker_then_first():
+    ev = pd.DataFrame({"ticker": ["GOOG", "GOOGL", "FOX", "FOXA", "NWS", "NWSA", "AAA"], "accession": ["a", "a", "b", "b", "c", "c", "d"]})
+    out, dropped = dedupe_accessions(ev, ["GOOGL", "AAA"])
+    assert out["ticker"].tolist() == ["GOOGL", "FOX", "NWS", "AAA"]
+    assert dropped == ["FOXA", "GOOG", "NWSA"]

@@ -19,22 +19,22 @@ sys.path.insert(0, str(root))
 from encoders import ENCODERS
 from pipeline.earnings import is_earnings
 from pipeline.eventtslm import build
-from surprise.textdata import copy_raw, reinit, load_emb, save_emb, sha256_file, text_table
+from surprise.textdata import copy_raw, dedupe_accessions, partial_events, reinit, load_emb, save_emb, sha256_file, text_table, universe_paths
 
 ref = Path("D:/Quant/Fall 2026/EventTSLM/data/events/raw/filings")
 LICENSES = {"BAAI/bge-small-en-v1.5": "mit", "ProsusAI/finbert": "apache-2.0 per the model card, not in the local cache and unverified"}
 CONFIGS = {"bge": "xattn.yaml", "bge_random": "xattn.yaml", "finbert": "xattn_finbert.yaml"}
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--universe", required=True, choices=["core"])
+ap.add_argument("--universe", required=True, choices=["core", "sp500"])
 ap.add_argument("--device", default="cpu")
 ap.add_argument("--encoders", default="bge,finbert,bge_random")
 ap.add_argument("--skip-embed", action="store_true")
+ap.add_argument("--partial", action="store_true")
 args = ap.parse_args()
 
-out = root / "data" / "text" / args.universe
+evf, raw, out = universe_paths(root, args.universe)
 out.mkdir(parents=True, exist_ok=True)
-raw = root / "data" / "events" / "raw" / "filings"
 mf = out / "manifest.json"
 man = json.loads(mf.read_text()) if mf.exists() else {"encoders": {}}
 now = lambda: pd.Timestamp.now("UTC").isoformat()
@@ -68,18 +68,42 @@ def stats(a):
 
 
 tf, bf = out / "texts.parquet", out / "bodies.parquet"
-if not tf.exists() or not bf.exists():
-    ev = pd.read_parquet(root / "data" / "events" / "events.parquet")
+if args.partial and args.universe == "core":
+    raise SystemExit("--partial is for the sp500 universe")
+stale = (bool(man.get("partial")) and evf.exists()) or (args.partial and not evf.exists())
+if not tf.exists() or not bf.exists() or stale:
+    if stale:
+        for p in out.glob("emb_*.npz"):
+            p.unlink()
+        man["encoders"] = {}
+        man.pop("bge_random_vs_bge_cosine_50", None)
+    if evf.exists():
+        ev = pd.read_parquet(evf)
+        man.pop("partial", None)
+    elif args.partial:
+        ciks = json.loads((root / "data" / "surprise" / "sp500" / "manifest.json").read_text())["ciks"]
+        ev, man["partial"] = partial_events(raw, ciks)
+        man["partial"]["built_utc"] = now()
+        print("partial table from raw folders", man["partial"])
+    else:
+        raise SystemExit(f"{evf} does not exist, pass --partial to build from the raw folders on disk")
     ev = ev[is_earnings(ev)].reset_index(drop=True)
+    if args.universe != "core":
+        keep = (root / "data" / "surprise" / "sp500" / "universe_text.txt").read_text().split()
+        ev, man["duplicate_accession_tickers_dropped"] = dedupe_accessions(ev, keep)
     assert ev["accession"].is_unique
-    cp = out / "raw_copy.json"
-    log = json.loads(cp.read_text()) if cp.exists() else {}
-    for a in ev["accession"]:
-        if not (raw / a).exists():
-            raw.mkdir(parents=True, exist_ok=True)
-            log[a] = copy_raw(ref / a, raw / a)
-    cp.write_text(json.dumps(log, sort_keys=True, indent=1) + "\n")
-    man["raw_copy"] = {"source": str(ref), "folders": len(log), "files": sum(map(len, log.values())), "sha256_mismatches": 0}
+    log = {}
+    if args.universe == "core":
+        cp = out / "raw_copy.json"
+        log = json.loads(cp.read_text()) if cp.exists() else {}
+        for a in ev["accession"]:
+            if not (raw / a).exists():
+                raw.mkdir(parents=True, exist_ok=True)
+                log[a] = copy_raw(ref / a, raw / a)
+        cp.write_text(json.dumps(log, sort_keys=True, indent=1) + "\n")
+        man["raw_copy"] = {"source": str(ref), "folders": len(log), "files": sum(map(len, log.values())), "sha256_mismatches": 0}
+    else:
+        man["raw_copy"] = None
     df, bodies, nf = text_table(ev, raw, fetch, 200)
     df.to_parquet(tf, index=False)
     pd.DataFrame({"sha": list(bodies), "text": list(bodies.values())}).to_parquet(bf, index=False)
