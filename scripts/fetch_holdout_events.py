@@ -14,7 +14,7 @@ import requests
 
 root = Path(__file__).resolve().parents[1]
 NY = ZoneInfo("America/New_York")
-PRIOR_CIKS = {"AVGO": [1649338, 1441634], "BLK": [1364742], "DIS": [1001039], "LIN": [884905]}
+PRIOR_CIKS = {"AVGO": [1649338, 1441634], "BLK": [1364742], "DIS": [1001039], "LIN": [884905], "APA": [6769], "FERG": [1832433], "SKYD": [813828], "STE": [1624899, 815065], "VTRS": [1623613, 69499]}
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--universe", default=str(root / "configs" / "holdout_universe.txt"))
