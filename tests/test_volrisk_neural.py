@@ -415,12 +415,12 @@ def test_child_builds_sequences_only_for_gru(rv, tmp_path, monkeypatch, toy, fea
     monkeypatch.setattr(candidate, "fit_predict", fit)
     rv.cmd_child(SimpleNamespace(config=str(tmp_path / "config.json"), name="c1", folds=[2020], seed=0))
     if model == "gru":
-        assert set(seen["kw"]) == {"base_va", "base_tr", "S_tr", "S_va"}
+        assert set(seen["kw"]) == {"base_va", "base_tr", "tk_tr", "tk_va", "S_tr", "S_va"}
         assert seen["kw"]["S_va"].shape == (seen["n"], WINDOW, 7)
         assert seen["kw"]["S_tr"].shape[1:] == (WINDOW, 7)
         np.testing.assert_array_equal(seen["kw"]["S_va"], candidate.sequences(wide, ext, panel, WINDOW)[panel.index.get_level_values("date").year == 2020])
     else:
-        assert set(seen["kw"]) == {"base_va", "base_tr"}
+        assert set(seen["kw"]) == {"base_va", "base_tr", "tk_tr", "tk_va"}
 
 
 LEVELS = [0.1, 0.5, 0.9]
@@ -581,7 +581,7 @@ def child_tsfm(rv, tmp_path, monkeypatch, toy, feats, drop=0, write=True):
 def test_child_passes_the_reindexed_tsfm_cache(rv, tmp_path, monkeypatch, toy, feats):
     run, seen, S, panel = child_tsfm(rv, tmp_path, monkeypatch, toy, feats)
     run()
-    assert set(seen["kw"]) == {"base_va", "base_tr", "S_tr", "S_va"}
+    assert set(seen["kw"]) == {"base_va", "base_tr", "tk_tr", "tk_va", "S_tr", "S_va"}
     (year, tr, va), = harness.folds(panel)
     pd.testing.assert_frame_equal(seen["kw"]["S_tr"], S[tr])
     pd.testing.assert_frame_equal(seen["kw"]["S_va"], S[va])
@@ -601,3 +601,364 @@ def test_child_tsfm_missing_file_raises(rv, tmp_path, monkeypatch, toy, feats):
     run, seen, S, panel = child_tsfm(rv, tmp_path, monkeypatch, toy, feats, write=False)
     with pytest.raises(FileNotFoundError, match="toycache.parquet"):
         run()
+
+
+def cal_data(toy, feats, over, bases=False):
+    wide, ext, panel = toy
+    cfg = candidate.merge(CHEAP, {"loss": "gamma"} | over)
+    X_tr, y, r, dates, X_va, tr, va = build(feats, panel, wide["aclose"].index, cfg)
+    tick = panel.index.get_level_values("ticker").to_numpy()
+    kw = {"tk_tr": tick[tr], "tk_va": tick[va]}
+    if bases:
+        kw |= {"base_tr": pd.DataFrame({"garch": np.full(tr.sum(), 4e-4)}), "base_va": pd.DataFrame({"garch": np.full(va.sum(), 4e-4)})}
+    return cfg, (X_tr, y, r, dates, X_va), kw
+
+
+def cal_fit_forecasts(cfg, args, init=None):
+    X_tr, y, r, dates, X_va = args
+    fit, tail = harness.inner_split(dates, pd.DatetimeIndex(dates).unique().sort_values())
+    f = candidate.fit_lgb(X_tr, y, r, fit, tail, pd.concat([X_va, X_tr[fit]]), cfg, 0, init)[0]
+    return f[:len(X_va)], f[len(X_va):], fit, r
+
+
+def test_cal_uniform_multiplies_by_the_fit_row_scalar(toy, feats):
+    cfg, args, kw = cal_data(toy, feats, {"cal": "uniform"})
+    f, info = candidate.fit_predict(*args, cfg, 0, **kw)
+    f0, i0 = candidate.fit_predict(*args, candidate.merge(cfg, {"cal": None}), 0)
+    fv, f_fit, fit, r = cal_fit_forecasts(cfg, args)
+    c = harness.calibrate(r[fit], f_fit)
+    assert np.array_equal(fv, f0)
+    assert f == pytest.approx(c * f0, rel=1e-12)
+    assert info == i0 | {"cal": "uniform", "c": pytest.approx(c)}
+    assert "cal" not in i0
+
+
+def test_cal_uniform_with_a_base_extends_the_init_score(toy, feats):
+    cfg, args, kw = cal_data(toy, feats, {"cal": "uniform", "base": "garch"}, bases=True)
+    f, info = candidate.fit_predict(*args, cfg, 0, **kw)
+    f0, _ = candidate.fit_predict(*args, candidate.merge(cfg, {"cal": None}), 0, base_tr=kw["base_tr"], base_va=kw["base_va"])
+    b = np.full(len(args[0]), 4e-4)
+    fit, tail = harness.inner_split(args[3], pd.DatetimeIndex(args[3]).unique().sort_values())
+    init = (b[fit], b[tail], np.full(len(args[4]) + fit.sum(), 4e-4))
+    fv, f_fit, _, r = cal_fit_forecasts(cfg, args, init)
+    c = harness.calibrate(r[fit], f_fit)
+    assert np.array_equal(fv, f0)
+    assert f == pytest.approx(c * f0, rel=1e-12) and info["c"] == pytest.approx(c) and info["base"] == "garch"
+
+
+def test_cal_ticker_gives_per_ticker_factors_with_uniform_fallback(toy, feats):
+    cfg, args, kw = cal_data(toy, feats, {"cal": "ticker"})
+    f0, _ = candidate.fit_predict(*args, candidate.merge(cfg, {"cal": None}), 0)
+    fv, f_fit, fit, r = cal_fit_forecasts(cfg, args)
+    t_fit = kw["tk_tr"][fit]
+    cs = {t: harness.calibrate(r[fit][t_fit == t], f_fit[t_fit == t]) for t in COLS}
+    c = harness.calibrate(r[fit], f_fit)
+    assert len({round(v, 6) for v in cs.values()}) == 3
+    f, info = candidate.fit_predict(*args, cfg, 0, **kw)
+    assert f == pytest.approx(np.array([cs[t] for t in kw["tk_va"]]) * f0, rel=1e-12)
+    assert info["cal"] == "ticker" and info["c"] == pytest.approx(c)
+    unseen = np.where(kw["tk_va"] == "CCC", "ZZZ", kw["tk_va"])
+    g, _ = candidate.fit_predict(*args, cfg, 0, tk_tr=kw["tk_tr"], tk_va=unseen)
+    want = np.array([cs.get(t, c) for t in unseen])
+    assert (unseen == "ZZZ").any() and g == pytest.approx(want * f0, rel=1e-12)
+
+
+@pytest.mark.parametrize("cal", ["uniform", "ticker"])
+def test_cal_scales_the_tail_forecasts(toy, feats, monkeypatch, cal):
+    cfg, args, kw = cal_data(toy, feats, {"cal": cal, "blend_with": "garch", "blend_grid": [1.0]}, bases=True)
+    X_tr, y, r, dates, X_va = args
+    fit, tail = harness.inner_split(dates, pd.DatetimeIndex(dates).unique().sort_values())
+    n = len(X_va)
+    f_all = np.linspace(1e-3, 3e-3, n + fit.sum())
+    seen = {}
+
+    def stub(*a):
+        return f_all, np.full(tail.sum(), 2e-3), {"best_iter": 1}
+
+    def spy(rv, pred):
+        seen["pred"] = pred
+        return 0.0
+
+    monkeypatch.setattr(candidate, "fit_lgb", stub)
+    monkeypatch.setattr(harness, "qlike", spy)
+    f, info = candidate.fit_predict(*args, cfg, 0, **kw)
+    f_fit = f_all[n:]
+    c = harness.calibrate(r[fit], f_fit)
+    if cal == "uniform":
+        want_t = np.full(tail.sum(), c * 2e-3)
+        want_v = c * f_all[:n]
+    else:
+        t_fit = kw["tk_tr"][fit]
+        cs = {t: harness.calibrate(r[fit][t_fit == t], f_fit[t_fit == t]) for t in COLS}
+        want_t = np.array([cs[t] for t in kw["tk_tr"][tail]]) * 2e-3
+        want_v = np.array([cs[t] for t in kw["tk_va"]]) * f_all[:n]
+    assert seen["pred"] == pytest.approx(want_t, rel=1e-9)
+    assert f == pytest.approx(want_v, rel=1e-9)
+
+
+def test_cal_requires_lgb(toy, feats):
+    cfg, args, kw = cal_data(toy, feats, MLP | {"cal": "uniform"})
+    with pytest.raises(ValueError, match="cal supports model lgb only"):
+        candidate.fit_predict(*args, cfg, 0, **kw)
+
+
+def test_cal_ticker_requires_tickers_and_unknown_cal_raises(toy, feats):
+    cfg, args, kw = cal_data(toy, feats, {"cal": "ticker"})
+    for k in [{}, {"tk_tr": kw["tk_tr"]}, {"tk_va": kw["tk_va"]}]:
+        with pytest.raises(ValueError, match="cal ticker needs tk_tr and tk_va"):
+            candidate.fit_predict(*args, cfg, 0, **k)
+    with pytest.raises(ValueError, match="unknown cal pooled"):
+        candidate.fit_predict(*args, candidate.merge(cfg, {"cal": "pooled"}), 0, **kw)
+
+
+def test_cal_default_is_off_and_leaves_forecasts_alone(toy, feats):
+    assert candidate.CONFIG["cal"] is None
+    cfg, args, kw = cal_data(toy, feats, {})
+    f, info = candidate.fit_predict(*args, cfg, 0, **kw)
+    g, _ = candidate.fit_predict(*args, cfg, 0)
+    assert np.array_equal(f, g) and set(info) == {"best_iter"}
+
+
+def test_missing_base_column_names_the_base_and_the_fix(toy, feats):
+    cfg, args, kw = cal_data(toy, feats, {"base": "har_cal"}, bases=True)
+    with pytest.raises(KeyError, match="har_cal.*rerun the bases subcommand"):
+        candidate.fit_predict(*args, cfg, 0, base_tr=kw["base_tr"], base_va=kw["base_va"])
+
+
+def hand_frame():
+    lo = np.array([-1.0, -2.0, -1.0, -1.0, -1.0])
+    mid = np.array([0.0, -0.5, 0.5, 0.2, 0.1])
+    hi = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+    cols = {}
+    for h in range(5):
+        for q, v in [(0.9, hi), (0.1, lo), (0.5, mid)]:
+            cols[f"q{q}_h{h + 1}"] = [v[h], v[h] + 1.0]
+    return pd.DataFrame(cols, index=pd.Index(["a", "b"], name="k")), lo, mid, hi
+
+
+def test_tsfm_features_by_hand():
+    S, lo, mid, hi = hand_frame()
+    out = candidate.tsfm_features(S, "z_")
+    assert list(out.columns) == ["z_med", "z_mean", "z_spread"] and out.index.equals(S.index)
+    med = np.exp(mid).sum() / harness.H
+    mean = ((np.exp(lo) + np.exp(mid) + np.exp(hi)) / 3).sum() / harness.H
+    assert out["z_med"].to_numpy() == pytest.approx(np.log([med, med * np.e]), rel=1e-12)
+    assert out["z_mean"].to_numpy() == pytest.approx(np.log([mean, mean * np.e]), rel=1e-12)
+    assert out["z_spread"].to_numpy() == pytest.approx([3.2, 3.2], rel=1e-12)
+    raw = [candidate.tsfm_raw(S, "median"), candidate.tsfm_raw(S, "mean")]
+    assert np.array_equal(out["z_med"], np.log(raw[0])) and np.array_equal(out["z_mean"], np.log(raw[1]))
+
+
+def test_tsfm_features_read_columns_by_name_and_need_both_tails():
+    S = hand_frame()[0]
+    order = [f"q{q}_h{h}" for h in [5, 2, 1, 4, 3] for q in [0.5, 0.9, 0.1]]
+    pd.testing.assert_frame_equal(candidate.tsfm_features(S[order], "z_"), candidate.tsfm_features(S, "z_"))
+    with pytest.raises(ValueError, match="no q0.1 or q0.9"):
+        candidate.tsfm_features(S.drop(columns=["q0.9_h4"]), "z_")
+
+
+def test_groups_extend_config_and_stay_out_of_all():
+    assert candidate.GROUPS["tsfm"] == ["ltsfm_med", "ltsfm_mean", "tsfm_spread"]
+    assert candidate.GROUPS["tsfm_mkt"] == ["ltsfm_mkt_med", "ltsfm_vix_med"]
+    assert candidate.CONFIG["groups"]["tsfm"] is False and candidate.CONFIG["groups"]["tsfm_mkt"] is False
+    assert candidate.CONFIG["tsfm"] == {"cache": "chronos2_lpk1_c512", "agg": "mean", "mkt_cache": "chronos2_mkt_c512", "vix_cache": "chronos2_vix_c512"}
+    assert not set(candidate.ALL) & set(candidate.GROUPS["tsfm"] + candidate.GROUPS["tsfm_mkt"])
+    on = candidate.merge(candidate.CONFIG, {"groups.tsfm": True, "groups.tsfm_mkt": True})
+    assert candidate.columns(on) == candidate.columns(candidate.CONFIG) + candidate.GROUPS["tsfm"] + candidate.GROUPS["tsfm_mkt"]
+
+
+def child_run(rv, tmp_path, monkeypatch, toy, feats, over, caches):
+    wide, ext, panel = toy
+    cfg = candidate.merge(candidate.CONFIG, over)
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    (tmp_path / "trials" / "c1").mkdir(parents=True)
+    (tmp_path / "tsfm").mkdir()
+    for name, df in caches.items():
+        df.to_parquet(tmp_path / "tsfm" / f"{name}.parquet")
+        (tmp_path / "tsfm" / f"{name}.json").write_text(json.dumps({"sha256": "cd" * 32}))
+    seen = {}
+
+    def fit(X_tr, y, r, d, X_va, c, seed, **kw):
+        seen.update(X_tr=X_tr, X_va=X_va, kw=kw)
+        return np.full(len(X_va), 1e-3), {"epochs": 1}
+
+    def bases(year, p, tr, va, c):
+        return None, pd.DataFrame({"har_pooled": np.full(va.sum(), 1e-3), "garch": np.full(va.sum(), 1.2e-3)}, index=p.index[va])
+
+    real = harness.folds
+    monkeypatch.setattr(harness, "folds", lambda p: real(p, [2020]))
+    monkeypatch.setattr(rv, "load", lambda: (wide, panel, ext))
+    monkeypatch.setattr(rv, "load_bases", bases)
+    monkeypatch.setattr(candidate, "features", lambda *a, **k: feats)
+    monkeypatch.setattr(candidate, "fit_predict", fit)
+    rv.cmd_child(SimpleNamespace(config=str(tmp_path / "config.json"), name="c1", folds=[2020], seed=0))
+    return seen, cfg, panel
+
+
+def level_cache(index, seed):
+    lv = np.random.default_rng(seed).uniform(1e-4, 1e-3, (len(index), 3)) * np.array([0.5, 1.0, 2.0])
+    return qframe(list(lv), index=index).astype("float32")
+
+
+GROUP_OVER = {"groups.tsfm": True, "groups.tsfm_mkt": True, "tsfm.cache": "toylpk", "tsfm.mkt_cache": "toymkt", "tsfm.vix_cache": "toyvix"}
+
+
+def group_caches(panel, drop_rows=0, drop_dates=0):
+    dates = panel.index.get_level_values("date").unique()
+    return {"toylpk": level_cache(panel.index, 1).iloc[::-1].iloc[drop_rows:], "toymkt": level_cache(dates, 2).iloc[::-1].iloc[drop_dates:], "toyvix": level_cache(dates, 3)}
+
+
+def test_child_joins_the_zero_shot_groups_in_column_order(rv, tmp_path, monkeypatch, toy, feats):
+    wide, ext, panel = toy
+    seen, cfg, panel = child_run(rv, tmp_path, monkeypatch, toy, feats, GROUP_OVER, group_caches(panel))
+    (year, tr, va), = harness.folds(panel)
+    cols = candidate.columns(cfg)
+    assert cols[-5:] == ["ltsfm_med", "ltsfm_mean", "tsfm_spread", "ltsfm_mkt_med", "ltsfm_vix_med"]
+    assert list(seen["X_tr"].columns) == cols and list(seen["X_va"].columns) == cols
+    own = candidate.tsfm_features(level_cache(panel.index, 1), "ltsfm_").set_axis(candidate.GROUPS["tsfm"], axis=1)
+    dates = panel.index.get_level_values("date")
+    mkt = candidate.tsfm_features(level_cache(dates.unique(), 2), "m_")["m_med"].reindex(dates).to_numpy()
+    vix = candidate.tsfm_features(level_cache(dates.unique(), 3), "m_")["m_med"].reindex(dates).to_numpy()
+    for mask, X in [(tr, seen["X_tr"]), (va, seen["X_va"])]:
+        np.testing.assert_allclose(X[candidate.GROUPS["tsfm"]].to_numpy(), own.to_numpy()[mask], rtol=1e-12)
+        np.testing.assert_allclose(X["ltsfm_mkt_med"], mkt[mask], rtol=1e-12)
+        np.testing.assert_allclose(X["ltsfm_vix_med"], vix[mask], rtol=1e-12)
+    assert not np.allclose(mkt, vix)
+    pd.testing.assert_frame_equal(seen["X_va"][candidate.columns(candidate.CONFIG)], feats[candidate.columns(candidate.CONFIG)][va])
+    assert set(seen["kw"]) == {"base_va", "base_tr", "tk_tr", "tk_va"}
+
+
+def test_child_market_group_alone_does_not_need_the_lpk1_cache(rv, tmp_path, monkeypatch, toy, feats):
+    wide, ext, panel = toy
+    caches = group_caches(panel)
+    del caches["toylpk"]
+    seen, cfg, panel = child_run(rv, tmp_path, monkeypatch, toy, feats, GROUP_OVER | {"groups.tsfm": False}, caches)
+    assert list(seen["X_tr"].columns) == candidate.columns(cfg) and "ltsfm_med" not in seen["X_tr"].columns
+
+
+def test_child_group_features_leave_the_shared_frame_alone(rv, tmp_path, monkeypatch, toy, feats):
+    wide, ext, panel = toy
+    before = list(feats.columns)
+    child_run(rv, tmp_path, monkeypatch, toy, feats, GROUP_OVER, group_caches(panel))
+    assert list(feats.columns) == before
+
+
+def test_child_group_missing_rows_or_dates_raise(rv, tmp_path, monkeypatch, toy, feats):
+    wide, ext, panel = toy
+    with pytest.raises(ValueError, match="3 panel rows missing from toylpk.parquet"):
+        child_run(rv, tmp_path, monkeypatch, toy, feats, GROUP_OVER, group_caches(panel, drop_rows=3))
+
+
+def test_child_group_missing_dates_raise(rv, tmp_path, monkeypatch, toy, feats):
+    wide, ext, panel = toy
+    with pytest.raises(ValueError, match="2 panel dates missing from toymkt.parquet"):
+        child_run(rv, tmp_path, monkeypatch, toy, feats, GROUP_OVER, group_caches(panel, drop_dates=2))
+
+
+def test_bases_passes_the_features_to_the_harness(rv, tmp_path, monkeypatch, toy, feats):
+    wide, ext, panel = toy
+    year = panel.index.get_level_values("date").year
+    tr, va = np.asarray(year < 2020), np.asarray(year == 2020)
+    seen = {}
+
+    def fake(w, p, train, val, X=None):
+        seen["X"] = X
+        return pd.DataFrame({"garch": 1.0}, index=p.index[train]), pd.DataFrame({"garch": 1.0}, index=p.index[val])
+
+    monkeypatch.setattr(harness, "bases", fake)
+    monkeypatch.setattr(harness, "folds", lambda p: [(2020, tr, va)])
+    monkeypatch.setattr(rv, "load", lambda: (wide, panel, ext))
+    monkeypatch.setattr(candidate, "features", lambda w, e, p, path, **k: feats)
+    rv.cmd_bases(SimpleNamespace(folds=[2020]))
+    assert seen["X"] is feats
+    assert len(pd.read_parquet(tmp_path / "bases" / "train_2020.parquet")) == tr.sum()
+
+
+def emb_data(n_emb=8, nan=False, const=False):
+    X_tr, y, r, fit, tail, X_va = mlp_data()
+    rng = np.random.default_rng(6)
+    e = pd.DataFrame(rng.normal(size=(500, n_emb)).astype("float32"), columns=[f"e{i}" for i in range(n_emb)])
+    if const:
+        e["e1"] = 2.0
+    if nan:
+        e.loc[3, "e2"] = np.nan
+    return e.iloc[:400], X_tr, y, r, fit, tail, e.iloc[400:], X_va
+
+
+EMB = {"model": "emb", "loss": "gamma", "emb.hidden": 8, "emb.epochs": 3, "emb.batch": 64, "emb.patience": 2}
+
+
+@pytest.mark.parametrize("static", [[], ["a", "b"]])
+@pytest.mark.parametrize("loss", ["gamma", "l2"])
+def test_fit_emb_positive_finite_and_deterministic(static, loss):
+    S_tr, X_tr, y, r, fit, tail, S_va, X_va = emb_data(nan=True, const=True)
+    cfg = candidate.merge(candidate.CONFIG, EMB | {"loss": loss, "emb.static": static})
+    f, ft, info = candidate.fit_emb(S_tr, X_tr, y, r, fit, tail, S_va, X_va, cfg, 0)
+    g, gt, _ = candidate.fit_emb(S_tr, X_tr, y, r, fit, tail, S_va, X_va, cfg, 0)
+    h, _, _ = candidate.fit_emb(S_tr, X_tr, y, r, fit, tail, S_va, X_va, cfg, 1)
+    assert f.shape == (100,) and ft.shape == (tail.sum(),)
+    assert np.isfinite(f).all() and (f > 0).all() and np.isfinite(ft).all() and (ft > 0).all()
+    assert np.array_equal(f, g) and np.array_equal(ft, gt) and not np.allclose(f, h)
+    assert info["dim"] == 8 and info["loss"] == loss and 1 <= info["epochs"] <= 3
+
+
+def test_fit_emb_static_columns_change_the_forecast_and_must_exist():
+    S_tr, X_tr, y, r, fit, tail, S_va, X_va = emb_data()
+    cfg = candidate.merge(candidate.CONFIG, EMB)
+    f, _, _ = candidate.fit_emb(S_tr, X_tr, y, r, fit, tail, S_va, X_va, cfg, 0)
+    g, _, _ = candidate.fit_emb(S_tr, X_tr, y, r, fit, tail, S_va, X_va, candidate.merge(cfg, {"emb.static": ["a"]}), 0)
+    assert not np.allclose(f, g)
+    with pytest.raises(ValueError, match="nope"):
+        candidate.fit_emb(S_tr, X_tr, y, r, fit, tail, S_va, X_va, candidate.merge(cfg, {"emb.static": ["nope"]}), 0)
+
+
+def test_fit_emb_is_invariant_to_an_affine_rescale_of_the_embeddings():
+    S_tr, X_tr, y, r, fit, tail, S_va, X_va = emb_data()
+    cfg = candidate.merge(candidate.CONFIG, EMB)
+    f, ft, _ = candidate.fit_emb(S_tr, X_tr, y, r, fit, tail, S_va, X_va, cfg, 0)
+    g, gt, _ = candidate.fit_emb(S_tr * 7 + 3, X_tr, y, r, fit, tail, S_va * 7 + 3, X_va, cfg, 0)
+    assert g == pytest.approx(f, rel=1e-3) and gt == pytest.approx(ft, rel=1e-3)
+
+
+def test_fit_predict_dispatches_emb_and_needs_both_frames():
+    S_tr, X_tr, y, r, fit, tail, S_va, X_va = emb_data()
+    cfg = candidate.merge(candidate.CONFIG, EMB)
+    dates = pd.date_range("2018-01-02", periods=400, freq="B")
+    f, info = candidate.fit_predict(X_tr, y, r, dates, X_va, cfg, 0, S_tr=S_tr, S_va=S_va)
+    fit_, tail_ = harness.inner_split(dates, dates)
+    g, gt, ginfo = candidate.fit_emb(S_tr, X_tr, y, r, fit_, tail_, S_va, X_va, cfg, 0)
+    assert np.array_equal(f, g) and info == ginfo
+    for kw in [{}, {"S_tr": S_tr}, {"S_va": S_va}]:
+        with pytest.raises(ValueError, match="emb needs S_tr and S_va"):
+            candidate.fit_predict(X_tr, y, r, dates, X_va, cfg, 0, **kw)
+
+
+def test_train_net_is_shared_and_mlp_numbers_are_unchanged():
+    X_tr, y, r, fit, tail, X_va = mlp_data()
+    want = {
+        "l2": ([0.0011006204488047892, 0.0011058380735529654, 0.0010469976778124974], 1),
+        "gamma": ([0.0008904937526943083, 0.0010626042888033755, 0.001192111587777571], 5)
+    }
+    for loss, (head, epochs) in want.items():
+        cfg = candidate.merge(candidate.CONFIG, {"loss": loss, "mlp.hidden": 8, "mlp.epochs": 5, "mlp.lr": 1e-2, "mlp.batch": 64, "mlp.patience": 5})
+        f, ft, info = candidate.fit_mlp(X_tr, y, r, fit, tail, X_va, cfg, 4)
+        assert f[:3] == pytest.approx(head, rel=1e-9) and info == {"epochs": epochs, "loss": loss}
+    assert candidate.CONFIG["emb"] == {"cache": "chronos2_emb_lpk1_c512", "hidden": 64, "epochs": 100, "lr": 1e-3, "batch": 2048, "patience": 10, "static": []}
+
+
+def test_child_loads_the_emb_cache_through_the_shared_path(rv, tmp_path, monkeypatch, toy, feats):
+    wide, ext, panel = toy
+    e = pd.DataFrame(np.random.default_rng(7).normal(size=(len(panel), 8)), index=panel.index, columns=[f"e{i}" for i in range(8)]).astype("float16")
+    seen, cfg, panel = child_run(rv, tmp_path, monkeypatch, toy, feats, {"model": "emb", "emb.cache": "toyemb"}, {"toyemb": e.iloc[::-1]})
+    (year, tr, va), = harness.folds(panel)
+    assert set(seen["kw"]) == {"base_va", "base_tr", "tk_tr", "tk_va", "S_tr", "S_va"}
+    assert seen["kw"]["S_tr"].dtypes.eq("float32").all()
+    pd.testing.assert_frame_equal(seen["kw"]["S_va"], e.astype("float32")[va])
+    assert json.loads((tmp_path / "trials" / "c1" / "metrics.json").read_text())["info"]["2020"] == {"epochs": 1, "cache_sha": "cd" * 6}
+
+
+def test_child_emb_missing_rows_raise(rv, tmp_path, monkeypatch, toy, feats):
+    wide, ext, panel = toy
+    e = pd.DataFrame(1.0, index=panel.index, columns=["e0", "e1"]).astype("float16")
+    with pytest.raises(ValueError, match="4 panel rows missing from toyemb.parquet"):
+        child_run(rv, tmp_path, monkeypatch, toy, feats, {"model": "emb", "emb.cache": "toyemb"}, {"toyemb": e.iloc[4:]})

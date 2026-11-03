@@ -146,13 +146,25 @@ def load_bases(year, panel, tr, va, cfg):
     return None, pd.read_parquet(runs / f"baselines{harness.HSUF}" / f"forecasts_{year}.parquet").loc[panel.index[va], ["har_pooled", "garch"]]
 
 
+def load_cache(name, index, what):
+    path = runs / "tsfm" / f"{name}.parquet"
+    if not path.exists():
+        raise FileNotFoundError(f"missing {path}")
+    S = pd.read_parquet(path).reindex(index)
+    miss = int(S.isna().all(axis=1).sum())
+    if miss:
+        raise ValueError(f"{miss} panel {what} missing from {path.name}")
+    return S, path
+
+
 def cmd_bases(args):
     wide, panel, ext = load()
     out = runs / f"bases{harness.HSUF}"
     out.mkdir(parents=True, exist_ok=True)
+    X = candidate.features(wide, ext, panel, root / "data" / "events" / "events.parquet")
     for year, tr, va in [f for f in harness.folds(panel) if f[0] in args.folds]:
         n = len(harness.garch_bad)
-        b_tr, b_va = harness.bases(wide, panel, tr, va)
+        b_tr, b_va = harness.bases(wide, panel, tr, va, X)
         b_tr.to_parquet(out / f"train_{year}.parquet")
         b_va.to_parquet(out / f"val_{year}.parquet")
         with open(out / "garch_log.txt", "a", encoding="utf-8") as f:
@@ -196,19 +208,23 @@ def cmd_baselines(args):
 def cmd_child(args):
     cfg = json.loads(Path(args.config).read_text())
     wide, panel, ext = load()
-    X = candidate.features(wide, ext, panel, root / "data" / "events" / "events.parquet")[candidate.columns(cfg)]
+    X = candidate.features(wide, ext, panel, root / "data" / "events" / "events.parquet")
     y = panel["y"].to_numpy()
     rv = panel["rv_fwd"].to_numpy()
     dates = panel.index.get_level_values("date")
+    tick = panel.index.get_level_values("ticker").to_numpy()
+    if cfg["groups"]["tsfm"]:
+        Z = load_cache(cfg["tsfm"]["cache"], panel.index, "rows")[0]
+        X = X.join(candidate.tsfm_features(Z, "ltsfm_").set_axis(candidate.GROUPS["tsfm"], axis=1))
+    if cfg["groups"]["tsfm_mkt"]:
+        for name, col in zip([cfg["tsfm"]["mkt_cache"], cfg["tsfm"]["vix_cache"]], candidate.GROUPS["tsfm_mkt"]):
+            M = load_cache(name, dates.unique(), "dates")[0]
+            X = X.assign(**{col: candidate.tsfm_features(M, "m_")["m_med"].reindex(dates).to_numpy()})
+    X = X[candidate.columns(cfg)]
     S = candidate.sequences(wide, ext, panel, cfg["gru"]["window"]) if cfg["model"] == "gru" else None
-    if cfg["model"] == "tsfm":
-        path = runs / "tsfm" / f"{cfg['tsfm']['cache']}.parquet"
-        if not path.exists():
-            raise FileNotFoundError(f"missing {path}")
-        S = pd.read_parquet(path).reindex(panel.index)
-        miss = int(S.isna().all(axis=1).sum())
-        if miss:
-            raise ValueError(f"{miss} panel rows missing from {path.name}")
+    if cfg["model"] in ("tsfm", "emb"):
+        S, path = load_cache(cfg[cfg["model"]]["cache"], panel.index, "rows")
+        S = S.astype("float32")
         sha = json.loads(path.with_suffix(".json").read_text())["sha256"][:12]
     out = runs / f"trials{harness.HSUF}" / args.name
     frames = {}
@@ -216,8 +232,8 @@ def cmd_child(args):
     for year, tr, va in [f for f in harness.folds(panel) if f[0] in args.folds]:
         base_tr, base_va = load_bases(year, panel, tr, va, cfg)
         seq = {} if S is None else {"S_tr": S[tr], "S_va": S[va]}
-        f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X[va], cfg, args.seed, base_va=base_va, base_tr=base_tr, **seq)
-        if cfg["model"] == "tsfm":
+        f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X[va], cfg, args.seed, base_va=base_va, base_tr=base_tr, tk_tr=tick[tr], tk_va=tick[va], **seq)
+        if cfg["model"] in ("tsfm", "emb"):
             info[str(year)]["cache_sha"] = sha
         df = pd.DataFrame({"rv_fwd": rv[va], "cand": f}, index=panel.index[va])
         df.to_parquet(out / f"forecasts_{year}.parquet")

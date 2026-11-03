@@ -295,7 +295,7 @@ def small_panel():
 def test_bases_writes_cache_and_logs(rv, tmp_path, monkeypatch):
     panel, tr, va = small_panel()
 
-    def fake(wide, p, train, val):
+    def fake(wide, p, train, val, X=None):
         harness.garch_bad.append((2017, "B"))
         return frame(p.index[train], ["garch", "ewma", "har_pooled"]), frame(p.index[val], ["garch", "ewma", "har_pooled"])
 
@@ -303,6 +303,7 @@ def test_bases_writes_cache_and_logs(rv, tmp_path, monkeypatch):
     monkeypatch.setattr(harness, "garch_bad", [])
     monkeypatch.setattr(harness, "folds", lambda p: [(2017, tr, va)])
     monkeypatch.setattr(rv, "load", lambda: (None, panel, None))
+    monkeypatch.setattr(rv.candidate, "features", lambda *a, **k: None)
     rv.cmd_bases(SimpleNamespace(folds=[2017]))
     assert len(pd.read_parquet(tmp_path / "bases" / "train_2017.parquet")) == 4
     assert len(pd.read_parquet(tmp_path / "bases" / "val_2017.parquet")) == 2
@@ -477,9 +478,10 @@ def test_h22_ledger_note_on_every_row(h22, rv, tmp_path):
 
 def test_h22_bases_and_nested_use_suffixed_dirs(h22, rv, tmp_path, monkeypatch):
     panel, tr, va = small_panel()
-    monkeypatch.setattr(harness, "bases", lambda w, p, train, val: (frame(p.index[train], ["garch", "ewma", "har_pooled"]), frame(p.index[val], ["garch", "ewma", "har_pooled"])), raising=False)
+    monkeypatch.setattr(harness, "bases", lambda w, p, train, val, X=None: (frame(p.index[train], ["garch", "ewma", "har_pooled"]), frame(p.index[val], ["garch", "ewma", "har_pooled"])), raising=False)
     monkeypatch.setattr(harness, "folds", lambda p: [(2017, tr, va)])
     monkeypatch.setattr(rv, "load", lambda: (None, panel, None))
+    monkeypatch.setattr(rv.candidate, "features", lambda *a, **k: None)
     rv.cmd_bases(SimpleNamespace(folds=[2017]))
     assert names(tmp_path) == ["bases_h22"]
     b_tr, b_va = rv.load_bases(2017, panel, tr, va, {"base": "garch", "blend_with": None})

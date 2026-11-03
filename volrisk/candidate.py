@@ -11,7 +11,7 @@ from volrisk import harness
 CONFIG = {
     "model": "lgb",
     "loss": "l2",
-    "groups": {"rv": True, "range": True, "gap_signed": True, "volume": True, "market": True, "vix": True, "calendar": True, "since_er": True},
+    "groups": {"rv": True, "range": True, "gap_signed": True, "volume": True, "market": True, "vix": True, "calendar": True, "since_er": True, "tsfm": False, "tsfm_mkt": False},
     "extras": {"ticker_id": False, "semivar": False, "quarticity": False, "to_er_est": False},
     "params": {"objective": "regression", "num_leaves": 31, "learning_rate": 0.03, "min_data_in_leaf": 500, "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "lambda_l2": 5.0, "num_threads": 8, "verbose": -1},
     "rounds": 3000,
@@ -19,10 +19,12 @@ CONFIG = {
     "ridge_alphas": [0.1, 1.0, 10.0, 100.0],
     "mlp": {"hidden": 64, "epochs": 200, "lr": 1e-3, "batch": 4096, "patience": 20},
     "gru": {"hidden": 64, "window": 66, "epochs": 60, "lr": 1e-3, "batch": 1024, "patience": 8, "static": []},
-    "tsfm": {"cache": "chronos2_lpk1_c512", "agg": "mean"},
+    "tsfm": {"cache": "chronos2_lpk1_c512", "agg": "mean", "mkt_cache": "chronos2_mkt_c512", "vix_cache": "chronos2_vix_c512"},
+    "emb": {"cache": "chronos2_emb_lpk1_c512", "hidden": 64, "epochs": 100, "lr": 1e-3, "batch": 2048, "patience": 10, "static": []},
     "avg_with": [],
     "base": None,
     "base_feature": False,
+    "cal": None,
     "blend_with": None,
     "blend_grid": [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
 }
@@ -35,7 +37,9 @@ GROUPS = {
     "market": ["mkt_r1", "mkt_lrv5", "mkt_lrv22", "disp1", "disp5", "beta252", "lidio252"],
     "vix": ["lvix", "dlvix5", "vrp22", "spx_lrv5", "spx_lrv22", "spx_lpk5"],
     "calendar": ["dow", "month", "span_days"],
-    "since_er": ["since_er"]
+    "since_er": ["since_er"],
+    "tsfm": ["ltsfm_med", "ltsfm_mean", "tsfm_spread"],
+    "tsfm_mkt": ["ltsfm_mkt_med", "ltsfm_vix_med"]
 }
 
 EXTRAS = {
@@ -45,7 +49,8 @@ EXTRAS = {
     "to_er_est": ["to_er_est", "er5_est"]
 }
 
-ALL = [c for g in (GROUPS, EXTRAS) for v in g.values() for c in v]
+EXTERNAL = ["tsfm", "tsfm_mkt"]
+ALL = [c for g in (GROUPS, EXTRAS) for k, v in g.items() if k not in EXTERNAL for c in v]
 SEQ = ["lrv1", "lpk1", "lgap1", "r1", "mkt_lrv1", "lvix", "spx_lrv1"]
 FINITE = ["dow", "month", "span_days", "ticker_id", "since_er", "to_er_est", "er5_est"]
 
@@ -317,12 +322,10 @@ def loss_fn(out, yc, rv, mu, loss):
     return ((out - yc) ** 2).mean()
 
 
-def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
+def train_net(a, y, rv, fit, tail, b, m, loss, seed):
     torch.set_num_threads(8)
     torch.manual_seed(seed)
     np.random.seed(seed)
-    m = cfg["mlp"]
-    a, b = design(X_tr, X_va, fit)
     mu = y[fit].mean()
     xa = torch.tensor(a, dtype=torch.float32)
     ya = torch.tensor(y - mu, dtype=torch.float32)
@@ -337,10 +340,10 @@ def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
         for i in range(0, len(xf), m["batch"]):
             j = perm[i:i + m["batch"]]
             opt.zero_grad()
-            loss_fn(net(xf[j]).squeeze(1), yf[j], rf[j], mu, cfg["loss"]).backward()
+            loss_fn(net(xf[j]).squeeze(1), yf[j], rf[j], mu, loss).backward()
             opt.step()
         with torch.no_grad():
-            v = float(loss_fn(net(xt).squeeze(1), yt, rt, mu, cfg["loss"]))
+            v = float(loss_fn(net(xt).squeeze(1), yt, rt, mu, loss))
         if v < best:
             best, wait, epoch, state = v, 0, e + 1, copy.deepcopy(net.state_dict())
         else:
@@ -352,11 +355,38 @@ def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
         pf = net(xf).squeeze(1).numpy().astype(float) + mu
         pt = net(xt).squeeze(1).numpy().astype(float) + mu
         pv = net(torch.tensor(b, dtype=torch.float32)).squeeze(1).numpy().astype(float) + mu
-    info = {"epochs": epoch, "loss": cfg["loss"]}
-    if cfg["loss"] == "gamma":
-        return np.exp(pv), np.exp(pt), info
+    return pf, pt, pv, epoch
+
+
+def finish(pf, pt, pv, rv, fit, loss):
+    if loss == "gamma":
+        return np.exp(pv), np.exp(pt)
     c = harness.calibrate(rv[fit], np.exp(pf))
-    return c * np.exp(pv), c * np.exp(pt), info
+    return c * np.exp(pv), c * np.exp(pt)
+
+
+def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
+    a, b = design(X_tr, X_va, fit)
+    pf, pt, pv, epoch = train_net(a, y, rv, fit, tail, b, cfg["mlp"], cfg["loss"], seed)
+    f, ft = finish(pf, pt, pv, rv, fit, cfg["loss"])
+    return f, ft, {"epochs": epoch, "loss": cfg["loss"]}
+
+
+def fit_emb(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed):
+    e = cfg["emb"]
+    need(X_tr, e["static"], "emb")
+    need(X_va, e["static"], "emb")
+    ea = S_tr.to_numpy(np.float32)
+    eb = S_va.to_numpy(np.float32)
+    mu = np.nanmean(ea[fit], axis=0, dtype=np.float64).astype(np.float32)
+    sd = np.nanstd(ea[fit], axis=0, dtype=np.float64).astype(np.float32)
+    sd[sd == 0] = 1.0
+    sa, sb = design(X_tr[e["static"]], X_va[e["static"]], fit)
+    a = np.column_stack([np.nan_to_num((ea - mu) / sd), sa])
+    b = np.column_stack([np.nan_to_num((eb - mu) / sd), sb])
+    pf, pt, pv, epoch = train_net(a, y, rv, fit, tail, b, e, cfg["loss"], seed)
+    f, ft = finish(pf, pt, pv, rv, fit, cfg["loss"])
+    return f, ft, {"epochs": epoch, "loss": cfg["loss"], "dim": ea.shape[1]}
 
 
 class GRUNet(torch.nn.Module):
@@ -426,8 +456,12 @@ def fit_gru(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed):
     return c * np.exp(pv), c * np.exp(pt), info
 
 
+def tsfm_cols(S):
+    return [(float(m[1]), int(m[2]), c) for c in S.columns if (m := re.fullmatch(r"q([0-9.]+)_h([0-9]+)", c))]
+
+
 def tsfm_raw(S, agg):
-    cols = [(float(m[1]), int(m[2]), c) for c in S.columns if (m := re.fullmatch(r"q([0-9.]+)_h([0-9]+)", c))]
+    cols = tsfm_cols(S)
     total = 0.0
     for h in range(1, 6):
         names = [c for q, k, c in cols if k == h and (agg == "mean" or q == 0.5)]
@@ -437,6 +471,17 @@ def tsfm_raw(S, agg):
     if not np.isfinite(total).all():
         raise ValueError(f"{int((~np.isfinite(total)).sum())} non-finite tsfm forecasts")
     return np.maximum(total / harness.H, harness.EPS)
+
+
+def tsfm_features(S, prefix):
+    cols = tsfm_cols(S)
+    lo = {k: c for q, k, c in cols if q == 0.1}
+    hi = {k: c for q, k, c in cols if q == 0.9}
+    if any(h not in lo or h not in hi for h in range(1, 6)):
+        raise ValueError("tsfm has no q0.1 or q0.9 column for some step")
+    spread = np.mean([S[hi[h]].to_numpy(float) - S[lo[h]].to_numpy(float) for h in range(1, 6)], axis=0)
+    out = {"med": np.log(tsfm_raw(S, "median")), "mean": np.log(tsfm_raw(S, "mean")), "spread": spread}
+    return pd.DataFrame({prefix + k: v for k, v in out.items()}, index=S.index)
 
 
 def fit_tsfm(S_tr, y, rv, fit, tail, S_va, cfg):
@@ -449,7 +494,7 @@ def fit_tsfm(S_tr, y, rv, fit, tail, S_va, cfg):
     return c * raw_va, c * raw_tr[tail], {"c": float(c), "agg": agg, "cache": cfg["tsfm"]["cache"]}
 
 
-def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None, S_tr=None, S_va=None):
+def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None, S_tr=None, S_va=None, tk_tr=None, tk_va=None):
     fit, tail = harness.inner_split(dates_tr, pd.DatetimeIndex(dates_tr).unique().sort_values())
     y = np.asarray(y_tr, dtype=float)
     rv = np.asarray(rv_tr, dtype=float)
@@ -460,14 +505,31 @@ def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base
             raise ValueError("base needs model lgb and loss gamma")
         if base_tr is None or base_va is None:
             raise ValueError("base needs base_tr and base_va")
+        if cfg["base"] not in base_tr.columns or cfg["base"] not in base_va.columns:
+            raise KeyError(f"base {cfg['base']} is not in the bases cache, rerun the bases subcommand")
         btr = base_tr[cfg["base"]].to_numpy(float)
         bva = base_va[cfg["base"]].to_numpy(float)
         init = (btr[fit], btr[tail], bva)
         if cfg["base_feature"]:
             X_tr = X_tr.assign(lbase=np.log(btr))
             X_va = X_va.assign(lbase=np.log(bva))
+    cal = cfg["cal"]
+    if cal:
+        if cal not in ("uniform", "ticker"):
+            raise ValueError(f"unknown cal {cal}")
+        if model != "lgb":
+            raise ValueError("cal supports model lgb only")
+        if cal == "ticker" and (tk_tr is None or tk_va is None):
+            raise ValueError("cal ticker needs tk_tr and tk_va")
     if model == "lgb":
-        f, ft, info = fit_lgb(X_tr, y, rv, fit, tail, X_va, cfg, seed, init)
+        X_v = X_va
+        if cal:
+            X_v = pd.concat([X_va, X_tr[fit]])
+            if init:
+                init = (init[0], init[1], np.concatenate([init[2], btr[fit]]))
+        f, ft, info = fit_lgb(X_tr, y, rv, fit, tail, X_v, cfg, seed, init)
+        if cal:
+            f, f_fit = f[:len(X_va)], f[len(X_va):]
     elif model == "ridge":
         f, ft, info = fit_ridge(X_tr, y, rv, fit, tail, X_va, cfg)
     elif model == "har_vix":
@@ -484,10 +546,24 @@ def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base
         if S_tr is None or S_va is None:
             raise ValueError("tsfm needs S_tr and S_va")
         f, ft, info = fit_tsfm(S_tr, y, rv, fit, tail, S_va, cfg)
+    elif model == "emb":
+        if S_tr is None or S_va is None:
+            raise ValueError("emb needs S_tr and S_va")
+        f, ft, info = fit_emb(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed)
     else:
         raise ValueError(f"unknown model {model}")
     if cfg["base"]:
         info["base"] = cfg["base"]
+    if cal:
+        c = harness.calibrate(rv[fit], f_fit)
+        cv, ct = c, c
+        if cal == "ticker":
+            t_fit = np.asarray(tk_tr)[fit]
+            cs = {t: harness.calibrate(rv[fit][t_fit == t], f_fit[t_fit == t]) for t in np.unique(t_fit)}
+            cv = np.array([cs.get(t, c) for t in np.asarray(tk_va)])
+            ct = np.array([cs.get(t, c) for t in np.asarray(tk_tr)[tail]])
+        f, ft = cv * f, ct * ft
+        info |= {"cal": cal, "c": c}
     if cfg["avg_with"]:
         f = np.mean([f] + [base_va[n].to_numpy(float) for n in cfg["avg_with"]], axis=0)
         if cfg["blend_with"]:
