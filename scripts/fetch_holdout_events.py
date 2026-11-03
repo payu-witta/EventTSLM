@@ -21,12 +21,13 @@ ap.add_argument("--universe", default=str(root / "configs" / "holdout_universe.t
 ap.add_argument("--out", default=str(root / "data" / "events"))
 ap.add_argument("--start", default="2014-01-01")
 ap.add_argument("--rate", type=float, default=5.0)
+ap.add_argument("--name", default="holdout")
 args = ap.parse_args()
 
 out = Path(args.out)
 tickers = sorted(set(Path(args.universe).read_text().split()))
-pq = out / "holdout_events.parquet"
-mf = out / "holdout_manifest.json"
+pq = out / f"{args.name}_events.parquet"
+mf = out / f"{args.name}_manifest.json"
 
 ua = os.environ.get("SEC_USER_AGENT")
 if not ua and (root / "secrets" / "sec_user_agent.txt").exists():
@@ -146,7 +147,7 @@ man = {
     "n_8k_a_rows": int((df["form"] == "8-K/A").sum()),
     "counts_per_ticker": df.groupby("ticker").size().to_dict(),
     "item_202_per_ticker": df[er].groupby("ticker").size().to_dict(),
-    "sha256": {"holdout_events.parquet": hashlib.sha256(pq.read_bytes()).hexdigest()}
+    "sha256": {pq.name: hashlib.sha256(pq.read_bytes()).hexdigest()}
 }
 mf.write_text(json.dumps(man, indent=2) + "\n")
 print(f"wrote {len(df)} rows ({man['n_item_202_rows']} with item 2.02) to {pq}")
