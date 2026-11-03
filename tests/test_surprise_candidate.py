@@ -44,6 +44,18 @@ def test_trains_fast_and_beats_zero(name):
 
 
 @pytest.mark.parametrize("name", list(MODELS))
+def test_extreme_feature_at_predict_is_winsorized(name):
+    ar, fin, meta, y = toy()
+    pred = MODELS[name](ar[:300], fin[:300], meta.iloc[:300], y[:300], {}, 0)
+    big = fin[300:].copy()
+    big[0, 7, 1] = 1e6
+    p0 = pred(ar[300:], fin[300:], meta.iloc[300:])
+    p1 = pred(ar[300:], big, meta.iloc[300:])
+    assert abs(p1[0] - p0[0]) < 1.0
+    np.testing.assert_allclose(p1[1:], p0[1:], atol=1e-5)
+
+
+@pytest.mark.parametrize("name", list(MODELS))
 def test_deterministic_given_seed(name):
     assert np.array_equal(run(name, seed=3)[1], run(name, seed=3)[1])
     assert not np.array_equal(run(name, seed=3)[1], run(name, seed=4)[1])

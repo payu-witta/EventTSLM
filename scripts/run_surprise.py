@@ -14,7 +14,6 @@ sys.path.insert(0, str(root))
 
 COLS = ["trial", "hypothesis", "code_hash", "config_hash", "data_hash", "seed", "per_fold", "pooled", "interval", "runtime_s", "gpu_minutes", "status", "note"]
 LEDGER = root / "DONOTCOMMIT" / "trials.tsv"
-LIMIT = 600
 REFS = ["zero", "mean_exp"]
 
 
@@ -72,14 +71,14 @@ def load_cfg(arg):
 
 
 def fit_predict(fit, blocks, meta, jobs, seed):
-    import numpy as np
     import pandas as pd
+    from surprise.harness import clip_pred
     y = blocks["y_sue"]
     parts = []
     for tr, targets in jobs:
         pred = fit(blocks["ar"][tr], blocks["fin"][tr], meta.iloc[tr], y[tr], seed)
         for name, idx in targets:
-            p = np.asarray(pred(blocks["ar"][idx], blocks["fin"][idx], meta.iloc[idx]), dtype=np.float64)
+            p = clip_pred(pred(blocks["ar"][idx], blocks["fin"][idx], meta.iloc[idx]))
             parts.append(pd.DataFrame({"id": idx, "y": y[idx], "pred": p, "split": name}))
     df = pd.concat(parts, ignore_index=True)
     df["year"] = meta["year"].to_numpy()[df["id"].to_numpy()]
@@ -171,6 +170,7 @@ def parser():
     ap.add_argument("--hypothesis", default="")
     ap.add_argument("--note", default="")
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
+    ap.add_argument("--limit", type=int, default=600)
     return ap
 
 
@@ -197,8 +197,8 @@ def main():
             return True
 
     def watchdog():
-        time.sleep(LIMIT)
-        if close("crash", f"watchdog {LIMIT} s"):
+        time.sleep(a.limit)
+        if close("crash", f"watchdog {a.limit} s"):
             os._exit(1)
 
     threading.Thread(target=watchdog, daemon=True).start()

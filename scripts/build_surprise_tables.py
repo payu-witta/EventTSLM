@@ -11,11 +11,12 @@ import pandas as pd
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
-from surprise.tables import CONCEPTS, NY, accepted_ts, add_available, annual_fy, available_ts, build_consensus, build_fundamentals
+from surprise.tables import CONCEPTS, NY, accepted_ts, add_available, annual_fy, available_ts, build_consensus, build_fundamentals, drop_excluded
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--universe-name", required=True)
 ap.add_argument("--start", default="2007-01-01")
+ap.add_argument("--exclude", nargs="*", default=[])
 args = ap.parse_args()
 
 out = root / "data" / "surprise" / args.universe_name
@@ -28,6 +29,8 @@ cnt = {}
 def load_facts():
     rows = []
     for t, cs in man["ciks"].items():
+        if t in args.exclude:
+            continue
         for c in cs:
             d = json.loads((out / "companyfacts" / f"CIK{c:010d}.json").read_bytes())["facts"]
             for tax, names in (("us-gaap", CONCEPTS), ("dei", ["EntityCommonStockSharesOutstanding"])):
@@ -45,6 +48,8 @@ def load_facts():
 def load_filings():
     parts = []
     for n, e in man["submissions"]["files"].items():
+        if e["ticker"] in args.exclude:
+            continue
         j = json.loads((out / "submissions" / n).read_bytes())
         d = pd.DataFrame(j["filings"]["recent"] if "filings" in j else j)
         d = d[d["form"].isin(FILING_FORMS) & (d["filingDate"] >= args.start)]
@@ -90,7 +95,7 @@ fund = add_available(fund, filings)
 fund.to_parquet(out / "fundamentals.parquet", index=False)
 print("fundamentals", fund.shape, flush=True)
 
-yahoo = pd.read_parquet(out / "earnings_yahoo.parquet")
+yahoo = drop_excluded(pd.read_parquet(out / "earnings_yahoo.parquet"), args.exclude)
 fetch_date = man["yahoo"]["retrieved_utc_start"][:10]
 cons, c = build_consensus(yahoo, fund, filings, fetch_date, annual_fy(facts))
 cnt["consensus"] = c
@@ -102,6 +107,7 @@ man["tables"] = {
     "built_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "versions": {k: version(k) for k in ["pandas", "pyarrow", "numpy"]} | {"python": platform.python_version()},
     "fetch_date_used": fetch_date,
+    "excluded": args.exclude,
     "files": {n + ".parquet": {"sha256": hashlib.sha256((out / (n + ".parquet")).read_bytes()).hexdigest(), "rows": len(pd.read_parquet(out / (n + ".parquet")))} for n in names},
     "counts": cnt,
     "rules": {

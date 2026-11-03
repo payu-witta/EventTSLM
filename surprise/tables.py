@@ -23,6 +23,10 @@ CONCEPTS = sorted({c for v in ITEMS.values() for c in v[2]} | {"DebtCurrent", "L
 COLS = ["ticker", "period_end", "item", "value", "filed", "accn", "form", "derived"]
 
 
+def drop_excluded(df, ex):
+    return df[~df["ticker"].isin(ex)].reset_index(drop=True)
+
+
 def at_ny(d, delta):
     return (d + delta).dt.tz_localize(NY).dt.tz_convert("UTC").dt.as_unit("ns")
 

@@ -21,6 +21,7 @@ ITEMS = ["eps_diluted", "net_income", "revenue", "operating_income", "gross_prof
 ITEM_ID = {k: i for i, k in enumerate(ITEMS)}
 FIN_NAMES = ["ep", "sp", "bp", "sales_g", "earn_g", "oi_assets", "roe", "roa", "lev", "mom", "rev", "vol", "turn", "size", "dy"]
 K = len(FIN_NAMES)
+CLIP = 5.0
 TS_COLS = ["origin_ts", "announce_ts", "lag_announce_ts", "lag_fin_ts"]
 META_COLS = ["ticker", "period_end", "fy", "fp", "origin", "origin_ts", "announce_ts", "announce_source", "horizon_days", "sd_hist", "eps_consensus", "eps_actual", "close_origin", "n_known", "n_fin_quarters", "year", "qblock", "lag_announce_ts", "lag_fin_ts", "mean_known"]
 FILES = {"consensus": "consensus.parquet", "fundamentals": "fundamentals.parquet", "filings": "filings.parquet", "prices": "prices/raw.parquet", "closes": "prices/closes.parquet"}
@@ -380,7 +381,7 @@ def select_and_score(fit_fn, blocks, meta, folds, target="y_sue", seed=0):
     for tr, va, year in folds:
         y = blocks[target]
         predict = fit_fn(blocks["ar"][tr], blocks["fin"][tr], meta.iloc[tr], y[tr], seed)
-        p = np.asarray(predict(blocks["ar"][va], blocks["fin"][va], meta.iloc[va]), float)
+        p = clip_pred(predict(blocks["ar"][va], blocks["fin"][va], meta.iloc[va]))
         ref = np.full(len(va), y[tr].mean())
         per[year] = score(y[va], p, ref)
         ys.append(y[va])
@@ -395,6 +396,20 @@ def select_and_score(fit_fn, blocks, meta, folds, target="y_sue", seed=0):
 
 def flat(ar, fin):
     return np.hstack([ar, fin.reshape(len(fin), -1)]).astype(np.float64)
+
+
+def clip_pred(p):
+    return np.clip(np.asarray(p, float), -CLIP, CLIP)
+
+
+def bounds(x, axis=0):
+    with np.errstate(all="ignore"):
+        lo, hi = np.nanpercentile(x, [1, 99], axis=axis, keepdims=True)
+    return np.where(np.isnan(lo), -np.inf, lo), np.where(np.isnan(hi), np.inf, hi)
+
+
+def winsor(x, b):
+    return np.clip(x, b[0], b[1])
 
 
 def fit_zero(ar, fin, meta, y, seed):
@@ -419,18 +434,22 @@ def fit_ar_ols(ar, fin, meta, y, seed):
 
 
 def fit_ridge(ar, fin, meta, y, seed):
+    x = flat(ar, fin)
+    b = bounds(x)
     m = make_pipeline(SimpleImputer(strategy="median", add_indicator=True), StandardScaler(), RidgeCV(alphas=np.logspace(-2, 3, 11)))
-    m.fit(flat(ar, fin), y)
-    return lambda a, f, mt: m.predict(flat(a, f))
+    m.fit(winsor(x, b), y)
+    return lambda a, f, mt: m.predict(winsor(flat(a, f), b))
 
 
 def fit_lgbm(ar, fin, meta, y, seed):
     x = flat(ar, fin)
+    b = bounds(x)
+    x = winsor(x, b)
     o = meta["origin_ts"].argsort(kind="stable").to_numpy()
     k = len(o) - max(1, int(0.15 * len(o)))
     m = lgb.LGBMRegressor(n_estimators=400, learning_rate=0.03, num_leaves=15, min_child_samples=50, colsample_bytree=0.8, subsample=0.8, subsample_freq=1, n_jobs=8, random_state=seed, verbose=-1)
     m.fit(x[o[:k]], y[o[:k]], eval_X=x[o[k:]], eval_y=y[o[k:]], callbacks=[lgb.early_stopping(50, verbose=False)])
-    return lambda a, f, mt: m.predict(flat(a, f))
+    return lambda a, f, mt: m.predict(winsor(flat(a, f), b))
 
 
 def fit_consensus_only(ar, fin, meta, y, seed):

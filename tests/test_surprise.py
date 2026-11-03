@@ -379,6 +379,29 @@ def test_learned_baselines_fit_and_handle_missing(name):
     assert np.isfinite(p2).all()
 
 
+def test_winsor_bounds_and_clip_pred():
+    x = np.c_[np.arange(200.0), np.full(200, np.nan)]
+    b = h.bounds(x)
+    assert b[0][0, 0] == pytest.approx(1.99) and b[1][0, 0] == pytest.approx(197.01)
+    assert b[0][0, 1] == -np.inf and b[1][0, 1] == np.inf
+    w = h.winsor(np.array([[-5.0, 3.0], [1e6, np.nan]]), b)
+    assert w[0, 0] == pytest.approx(1.99) and w[1, 0] == pytest.approx(197.01) and w[0, 1] == 3.0 and np.isnan(w[1, 1])
+    np.testing.assert_array_equal(h.clip_pred([-9.0, 0.5, 12.0]), [-5.0, 0.5, 5.0])
+
+
+@pytest.mark.parametrize("name", ["ridge", "lgbm"])
+def test_learned_baselines_ignore_extreme_feature_at_predict(name):
+    ar, fin, meta = rand_blocks()
+    y = 0.8 * ar[:, -1] + 0.1 * np.random.default_rng(1).normal(size=len(ar))
+    pred = h.BASELINES[name](ar[:200], fin[:200], meta.iloc[:200], y[:200], 0)
+    big = fin[200:].copy()
+    big[0, 7, 0] = 1e6
+    p0 = pred(ar[200:], fin[200:], meta.iloc[200:])
+    p1 = pred(ar[200:], big, meta.iloc[200:])
+    assert abs(p1[0] - p0[0]) < 0.5
+    np.testing.assert_allclose(p1[1:], p0[1:])
+
+
 def test_select_and_score_per_fold_and_pooled():
     ar, fin, meta = rand_blocks(60)
     y = ar[:, -1] * 2

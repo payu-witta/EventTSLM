@@ -6,6 +6,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from surprise.harness import bounds, winsor
+
 DEFAULTS = {
     "mlp": {"hidden": [64, 64], "dropout": 0.1, "lr": 1e-3, "wd": 1e-2, "batch": 128, "epochs": 60, "patience": 8, "clip": 1.0, "device": "cpu"},
     "tsmixer": {"blocks": 2, "hidden": 32, "dropout": 0.1, "lr": 1e-3, "wd": 1e-2, "batch": 128, "epochs": 60, "patience": 8, "clip": 1.0, "device": "cpu"}
@@ -112,6 +114,8 @@ def fit(kind, ar, fin, meta, y, cfg, seed):
     torch.use_deterministic_algorithms(True, warn_only=dev.type != "cpu")
     ar = np.asarray(ar, dtype=np.float64)
     fin = np.asarray(fin, dtype=np.float64)
+    ba, bf = bounds(ar, (0, 1)), bounds(fin, (0, 1))
+    ar, fin = winsor(ar, ba), winsor(fin, bf)
     st = {"a": moments(ar, (0, 1)), "f": moments(fin, (0, 1))}
     x = torch.from_numpy(encode(ar, fin, st)).to(dev)
     t, c = x.shape[1:]
@@ -121,7 +125,7 @@ def fit(kind, ar, fin, meta, y, cfg, seed):
     train(net, x, torch.as_tensor(np.asarray(y), dtype=torch.float32, device=dev), order, cfg, seed)
 
     def predict(ar, fin, meta):
-        xs = torch.from_numpy(encode(np.asarray(ar, dtype=np.float64), np.asarray(fin, dtype=np.float64), st)).to(dev)
+        xs = torch.from_numpy(encode(winsor(np.asarray(ar, dtype=np.float64), ba), winsor(np.asarray(fin, dtype=np.float64), bf), st)).to(dev)
         with torch.no_grad():
             return net(xs).cpu().numpy().astype(np.float64)
 

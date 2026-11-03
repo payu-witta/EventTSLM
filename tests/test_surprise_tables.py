@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from surprise.tables import accepted_ts, add_available, align_period, available_ts, build_consensus, build_fundamentals, derive_q4, first_filed, fy_fp, match_8k
+from surprise.tables import accepted_ts, add_available, align_period, available_ts, build_consensus, build_fundamentals, derive_q4, drop_excluded, first_filed, fy_fp, match_8k
 
 TS = pd.Timestamp
 
@@ -245,3 +245,9 @@ def test_fy_fp_from_fiscal_year_end_month():
     fy, fp = fy_fp(ends, ann)
     assert fy.tolist() == [2024, 2024, 2024]
     assert fp.tolist() == ["Q2", "Q4", "Q1"]
+
+
+def test_drop_excluded_removes_listed_tickers():
+    df = pd.DataFrame({"ticker": ["A", "GOOG", "B", "GOOG"], "x": [1, 2, 3, 4]})
+    assert drop_excluded(df, ["GOOG", "ZZZ"])["x"].tolist() == [1, 3]
+    assert drop_excluded(df, [])["x"].tolist() == [1, 2, 3, 4]
