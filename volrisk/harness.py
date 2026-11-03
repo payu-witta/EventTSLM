@@ -22,6 +22,7 @@ COLS = ["rv5", "rv22", "ewma", "har_ticker", "har_pooled", "garch", "lgb_har"]
 HAR = ["lrv1", "lrv5", "lrv22"]
 CAL_BUCKETS = [(0, 5), (6, 21), (22, 42), (43, 63)]
 CAL_COLS = ["lrv1", "lrv5", "lrv22", "lvix", "er5_est"]
+RANGE = ["lpk1", "lpk5", "lpk22"]
 
 garch_bad = []
 
@@ -232,11 +233,15 @@ def bl_har_pooled(panel, train, val):
     return c * np.exp(x[val] @ b)
 
 
-def cal_design(panel, X):
+def fe_design(panel, X, cols):
     tk = pd.get_dummies(panel.index.get_level_values("ticker")).to_numpy(float)
+    return np.column_stack([tk, X[cols].to_numpy(float)])
+
+
+def cal_design(panel, X):
     s = X["since_er"].to_numpy(float)
     b = np.column_stack([(s >= lo) & (s <= hi) for lo, hi in CAL_BUCKETS]).astype(float)
-    return np.column_stack([tk, X[CAL_COLS].to_numpy(float), b])
+    return np.column_stack([fe_design(panel, X, CAL_COLS), b])
 
 
 def har_cal_fit(panel, X, train):
@@ -248,6 +253,18 @@ def har_cal_fit(panel, X, train):
 
 def bl_har_cal(panel, X, train, val):
     x, b, c = har_cal_fit(panel, X, train)
+    return c * np.exp(x[val] @ b)
+
+
+def har_range_fit(panel, X, train):
+    x = fe_design(panel, X, RANGE)
+    b = np.linalg.lstsq(x[train], panel["y"].to_numpy()[train], rcond=None)[0]
+    c = calibrate(panel["rv_fwd"].to_numpy()[train], np.exp(x[train] @ b))
+    return x, b, c
+
+
+def bl_har_range(panel, X, train, val):
+    x, b, c = har_range_fit(panel, X, train)
     return c * np.exp(x[val] @ b)
 
 
@@ -271,7 +288,7 @@ def bl_garch(wide, panel, train, val):
     return f
 
 
-def bases(wide, panel, train, val):
+def bases(wide, panel, train, val, X=None):
     r = 100 * log_returns(wide).iloc[1:]
     dates = panel.index.get_level_values("date")
     tk = panel.index.get_level_values("ticker")
@@ -283,6 +300,9 @@ def bases(wide, panel, train, val):
         g[use] = garch_var(r, t, year, dates[m & train][0]).reindex(dates[use]).to_numpy()
     x, b, c = har_pooled_fit(panel, train)
     allb = pd.DataFrame({"garch": g, "ewma": panel["ewma5"].to_numpy(), "har_pooled": c * np.exp(x @ b)}, index=panel.index)
+    if X is not None:
+        xc, bc, cc = har_cal_fit(panel, X, train)
+        allb["har_cal"] = cc * np.exp(xc @ bc)
     return allb[train], allb[val]
 
 
@@ -317,8 +337,8 @@ def run_baselines(wide, panel, train, val, X=None):
     out = [bl_rv5(panel, val), bl_rv22(panel, val), bl_ewma(panel, val), bl_har_ticker(panel, train, val), bl_har_pooled(panel, train, val), bl_garch(wide, panel, train, val), bl_lgb_har(panel, train, val)]
     cols = COLS
     if X is not None:
-        out.append(bl_har_cal(panel, X, train, val))
-        cols = COLS + ["har_cal"]
+        out += [bl_har_cal(panel, X, train, val), bl_har_range(panel, X, train, val)]
+        cols = COLS + ["har_cal", "har_range"]
     return pd.DataFrame(dict(zip(cols, out)), index=panel.index[val])
 
 

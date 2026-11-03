@@ -610,7 +610,7 @@ def test_har_cal_recovers_an_exactly_linear_target():
 
 
 def cal_x(panel, lvix=0.5, er=0.0, since=130):
-    return pd.DataFrame({"lrv1": panel["lrv1"], "lrv5": panel["lrv5"], "lrv22": panel["lrv22"], "lvix": lvix, "er5_est": er, "since_er": since}, index=panel.index)
+    return pd.DataFrame({"lrv1": panel["lrv1"], "lrv5": panel["lrv5"], "lrv22": panel["lrv22"], "lpk1": panel["lrv1"], "lpk5": panel["lrv5"], "lpk22": panel["lrv22"], "lvix": lvix, "er5_est": er, "since_er": since}, index=panel.index)
 
 
 def test_har_cal_matches_har_pooled_when_extras_are_inert(big):
@@ -637,10 +637,66 @@ def test_run_baselines_with_x_appends_har_cal(big):
     w, panel = big
     _, tr, va = h.folds(panel, [2018])[0]
     plain = h.run_baselines(w, panel, tr, va)
-    out = h.run_baselines(w, panel, tr, va, cal_x(panel))
-    assert list(out.columns) == h.COLS + ["har_cal"]
+    X = cal_x(panel)
+    X[h.RANGE] = X[h.RANGE] * 0.9 + 0.1
+    out = h.run_baselines(w, panel, tr, va, X)
+    assert list(out.columns) == h.COLS + ["har_cal", "har_range"]
     assert np.isfinite(out.to_numpy()).all() and (out.to_numpy() > 0).all()
     pd.testing.assert_frame_equal(out[h.COLS], plain)
+    np.testing.assert_array_equal(out["har_cal"].to_numpy(), h.bl_har_cal(panel, X, tr, va))
+    np.testing.assert_array_equal(out["har_range"].to_numpy(), h.bl_har_range(panel, X, tr, va))
+
+
+def test_har_range_matches_har_pooled_on_the_same_regressors(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    f = h.bl_har_range(panel, cal_x(panel), tr, va)
+    np.testing.assert_allclose(f, h.bl_har_pooled(panel, tr, va), rtol=1e-8)
+
+
+def test_har_range_recovers_an_exactly_linear_target(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    rng = np.random.default_rng(0)
+    X = pd.DataFrame(rng.normal(size=(len(panel), 3)), index=panel.index, columns=h.RANGE)
+    x = h.fe_design(panel, X, h.RANGE)
+    y = x @ (rng.normal(size=x.shape[1]) * 0.3)
+    lin = panel.assign(y=y, rv_fwd=np.exp(y) - h.EPS)
+    np.testing.assert_allclose(h.bl_har_range(lin, X, tr, va), np.exp(y[va]), rtol=1e-8)
+
+
+def test_har_range_is_finite_and_positive(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    f = h.bl_har_range(panel, cal_x(panel), tr, va)
+    assert f.shape == (va.sum(),) and np.isfinite(f).all() and (f > 0).all()
+
+
+def test_fe_design_is_dummies_then_columns():
+    idx = pd.MultiIndex.from_product([pd.date_range("2020-01-01", periods=2), ["BBB", "AAA"]], names=["date", "ticker"])
+    panel = pd.DataFrame({"y": 0.0}, index=idx)
+    X = pd.DataFrame({"a": [1.0, 2.0, 3.0, 4.0], "b": [5, 6, 7, 8]}, index=idx)
+    x = h.fe_design(panel, X, ["b", "a"])
+    assert x.shape == (4, 4)
+    np.testing.assert_array_equal(x[:, :2], [[0, 1], [1, 0], [0, 1], [1, 0]])
+    np.testing.assert_array_equal(x[:, 2:], [[5, 1], [6, 2], [7, 3], [8, 4]])
+
+
+def test_bases_with_x_appends_har_cal(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    X = cal_x(panel)
+    X["lvix"] = np.random.default_rng(1).normal(size=len(X))
+    plain_tr, plain_va = h.bases(w, panel, tr, va)
+    btr, bva = h.bases(w, panel, tr, va, X)
+    assert list(btr.columns) == ["garch", "ewma", "har_pooled", "har_cal"] and list(bva.columns) == list(btr.columns)
+    pd.testing.assert_frame_equal(btr[plain_tr.columns], plain_tr)
+    pd.testing.assert_frame_equal(bva[plain_va.columns], plain_va)
+    np.testing.assert_array_equal(bva["har_cal"].to_numpy(), h.bl_har_cal(panel, X, tr, va))
+    x, b, c = h.har_cal_fit(panel, X, tr)
+    np.testing.assert_array_equal(btr["har_cal"].to_numpy(), (c * np.exp(x @ b))[tr])
+    for z in [btr, bva]:
+        assert np.isfinite(z.to_numpy()).all() and (z.to_numpy() > 0).all()
 
 
 def test_load_fresh_guard_and_log(tmp_path, close, monkeypatch):
