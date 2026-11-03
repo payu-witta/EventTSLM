@@ -63,6 +63,7 @@ ap.add_argument("--main-chars", type=int, default=3000)
 ap.add_argument("--ex-chars", type=int, default=5000)
 ap.add_argument("--amendments", action="store_true")
 ap.add_argument("--items", default="")
+ap.add_argument("--raw-only", action="store_true")
 ap.add_argument("--force", action="store_true")
 args = ap.parse_args()
 
@@ -71,7 +72,7 @@ raw = out / "raw"
 tickers = sorted(set(Path(args.universe).read_text().split()))
 mf = out / "manifest.json"
 pq = out / "events.parquet"
-params = {"start": args.start, "main_chars": args.main_chars, "ex_chars": args.ex_chars, "amendments": args.amendments, "items": args.items}
+params = {"start": args.start, "main_chars": args.main_chars, "ex_chars": args.ex_chars, "amendments": args.amendments, "items": args.items, "raw_only": args.raw_only}
 if not args.force and pq.exists() and mf.exists():
     old = json.loads(mf.read_text())
     if old["tickers"] == tickers and old["params"] == params:
@@ -154,11 +155,11 @@ def one(r):
             ex = td[2].a["href"].split("?doc=")[-1]
             break
     b = get(f"{base}/{r.primaryDocument}", d / r.primaryDocument)
-    body = text_of(b) if b else ""
+    body = text_of(b) if b and not args.raw_only else ""
     m = re.search(r"\bItem\s+\d\.\d\d\b", body, re.I)
     body = body[m.start():] if m else body
     bx = get(f"https://www.sec.gov{ex}", d / Path(ex).name) if ex else None
-    exb = text_of(bx) if bx else ""
+    exb = text_of(bx) if bx and not args.raw_only else ""
     codes = [c for c in r["items"].split(",") if c]
     head = f"Form {r.form}. Items: " + ("; ".join(f"{c} {ITEMS.get(c, 'Other')}" for c in codes) or "none listed")
     text = "\n\n".join(p for p in [head, body[:args.main_chars], "EX-99.1: " + exb[:args.ex_chars] if exb else ""] if p)
