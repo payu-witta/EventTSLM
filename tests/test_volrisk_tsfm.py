@@ -1,4 +1,6 @@
+import argparse
 import importlib.util
+import json
 import os
 from pathlib import Path
 
@@ -6,7 +8,9 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
-from volrisk import gpulock
+from chronos.chronos2 import Chronos2CoreConfig
+from exaone_forecast.finance import EXAONEFinance, EXAONEFinanceConfig
+from volrisk import candidate, gpulock, harness, tsfm
 
 
 def load_script():
@@ -143,3 +147,199 @@ def test_column_names_full_levels():
     names = mod.col_names(levels)
     assert len(names) == 105 and len(set(names)) == 105
     assert "q0.01_h1" in names and "q0.15_h3" in names and "q0.99_h5" in names
+
+
+LEVELS = [0.1, 0.5, 0.9]
+FC = {"context_length": 64, "input_patch_size": 16, "input_patch_stride": 16, "output_patch_size": 16, "quantiles": LEVELS, "use_reg_token": True, "use_arcsinh": True, "max_output_patches": 2}
+
+
+def tiny_chronos():
+    return Chronos2CoreConfig(d_model=32, d_kv=8, d_ff=64, num_layers=2, num_heads=4, chronos_config=dict(FC))
+
+
+def tiny_exaone():
+    torch.manual_seed(0)
+    cfg = EXAONEFinanceConfig(d_model=32, d_kv=8, d_ff=64, num_layers=2, num_heads=4, cnn_channels=16, mlp_variate_dim=16, forecasting_config=dict(FC))
+    return EXAONEFinance(cfg).eval()
+
+
+def toy_wide(n=320):
+    rng = np.random.default_rng(1)
+    idx = pd.bdate_range("2014-01-02", periods=n)
+    close = pd.DataFrame(100 * np.exp(np.cumsum(rng.normal(0, 0.01, (n, 3)), axis=0)), index=idx, columns=pd.Index(["A", "B", "C"], name="ticker"))
+    return {"close": close, "aclose": close, "ahigh": close * 1.01, "alow": close * 0.99}
+
+
+def fake_vix(monkeypatch, wide):
+    idx = wide["close"].index
+    ext = pd.DataFrame({"vix_close": 15 + np.arange(len(idx)) * 0.01}, index=idx)
+    monkeypatch.setattr(harness, "load_external", lambda path, index: ext)
+
+
+class TokenStub:
+    def embed(self, inputs, batch_size):
+        n = -(-max(len(c) for c in inputs) // 16)
+        t = torch.arange(n + 2, dtype=torch.float32)[:, None].repeat(1, 768)
+        return [t[None] for _ in inputs], None
+
+
+class RunStub:
+    quantiles = LEVELS
+
+    def embed(self, inputs, batch_size):
+        n = -(-max(len(c) for c in inputs) // 16)
+        return [torch.full((1, n + 2, 768), float(c[-1])) for c in inputs], None
+
+
+def run_args(tmp_path, **kw):
+    base = {"series": "lpk1", "backbone": "chronos2", "embed": False, "random_init": None, "context": 64, "device": "cpu", "batch": 4, "limit": 0, "out": str(tmp_path)}
+    return argparse.Namespace(**{**base, **kw})
+
+
+def test_mkt_series_is_date_indexed_market_variance():
+    mod = load_script()
+    wide = toy_wide()
+    s = mod.series(wide, "mkt")
+    m = harness.log_returns(wide).mean(axis=1)
+    assert s.shape == (len(m), 1)
+    assert s.index.equals(wide["aclose"].index)
+    np.testing.assert_allclose(s.iloc[:, 0].to_numpy(), candidate.l5(m ** 2).to_numpy())
+
+
+def test_vix_series_is_log_close_on_session_index(monkeypatch):
+    mod = load_script()
+    wide = toy_wide()
+    fake_vix(monkeypatch, wide)
+    s = mod.series(wide, "vix")
+    assert s.index.equals(wide["close"].index)
+    np.testing.assert_allclose(s.iloc[:, 0].to_numpy(), np.log(15 + np.arange(len(s)) * 0.01))
+
+
+@pytest.mark.parametrize("name", ["mkt", "vix"])
+def test_market_contexts_right_aligned_without_future(name, monkeypatch):
+    mod = load_script()
+    wide = toy_wide()
+    fake_vix(monkeypatch, wide)
+    vals = mod.series(wide, name).to_numpy()
+    pos = np.array([259, 280, 300])
+    col = np.zeros(3, dtype=int)
+    ctx = mod.make_contexts(vals, pos, col, 64)
+    for c, p in zip(ctx, pos):
+        assert len(c) == 64 and c[-1] == np.float32(vals[p, 0])
+        np.testing.assert_array_equal(c, vals[p - 63:p + 1, 0].astype(np.float32))
+    for c, p in zip(ctx, pos):
+        bumped = vals.copy()
+        bumped[p + 1:] += 1000
+        np.testing.assert_array_equal(c, mod.make_contexts(bumped, [p], [0], 64)[0])
+
+
+def test_pad_makes_every_context_full_width():
+    mod = load_script()
+    ctx = mod.make_contexts(toy_vals(), np.array([2, 20]), np.array([0, 1]), 8, pad=True)
+    assert [len(c) for c in ctx] == [8, 8]
+    assert np.isnan(ctx[0][:5]).all() and np.isfinite(ctx[0][5:]).all()
+
+
+def test_pooling_variants_from_token_tensor():
+    ctx = [np.arange(40, dtype=np.float32), np.arange(20, dtype=np.float32)]
+    mean, last = tsfm.embed(TokenStub(), ctx)
+    assert mean.shape == (2, 768) and last.shape == (2, 768)
+    np.testing.assert_allclose(mean[:, 0], [2.0, 2.5])
+    np.testing.assert_allclose(last[:, 0], [2.0, 2.0])
+
+
+def test_embed_run_writes_two_float16_caches(tmp_path, monkeypatch):
+    mod = load_script()
+    wide = toy_wide()
+    monkeypatch.setattr(harness, "load_wide", lambda path: wide)
+    monkeypatch.setattr(tsfm, "load_chronos2", lambda device: RunStub())
+    mod.run(run_args(tmp_path, series="mkt", embed=True))
+    pos = np.arange(252, 315)
+    want = mod.series(wide, "mkt").to_numpy()[pos, 0].astype(np.float16)
+    for kind in ["emb", "emblast"]:
+        df = pd.read_parquet(tmp_path / f"chronos2_{kind}_mkt_c64.parquet")
+        assert df.index.name == "date" and df.index.is_unique and isinstance(df.index, pd.DatetimeIndex)
+        assert len(df) == len(pos)
+        assert list(df.columns) == [f"e{i}" for i in range(768)]
+        assert (df.dtypes == np.float16).all()
+        np.testing.assert_array_equal(df["e0"].to_numpy(), want)
+        meta = json.loads((tmp_path / f"chronos2_{kind}_mkt_c64.json").read_text())
+        assert meta["n_rows"] == len(pos) and meta["d_model"] == 768 and "pooling" in meta and len(meta["sha256"]) == 64
+    assert not (tmp_path / "chronos2_mkt_c64.parquet").exists()
+
+
+def test_random_init_run_names_and_manifest(tmp_path, monkeypatch):
+    mod = load_script()
+    wide = toy_wide()
+    seen = []
+    monkeypatch.setattr(harness, "load_wide", lambda path: wide)
+    monkeypatch.setattr(tsfm, "random_chronos2", lambda device, seed: seen.append(seed) or RunStub())
+    mod.run(run_args(tmp_path, random_init=0))
+    assert seen == [0]
+    df = pd.read_parquet(tmp_path / "chronos2rand_emb_lpk1_c64.parquet")
+    assert df.index.names == ["date", "ticker"] and len(df) == 63 * 3
+    assert (tmp_path / "chronos2rand_emblast_lpk1_c64.parquet").exists()
+    meta = json.loads((tmp_path / "chronos2rand_emb_lpk1_c64.json").read_text())
+    assert "random init" in meta["weights"] and "manual_seed(0)" in meta["weights"]
+
+
+def test_random_init_weights_follow_seed():
+    a = tsfm.random_chronos2("cpu", 0, tiny_chronos()).model
+    b = tsfm.random_chronos2("cpu", 0, tiny_chronos()).model
+    c = tsfm.random_chronos2("cpu", 1, tiny_chronos()).model
+    assert not a.training
+    sa, sb, sc = a.state_dict(), b.state_dict(), c.state_dict()
+    assert all(torch.equal(sa[k], sb[k]) for k in sa)
+    assert any(not torch.equal(sa[k], sc[k]) for k in sa)
+
+
+def test_exaone_columns_from_model_levels():
+    mod = load_script()
+    levels = tsfm.exaone_levels(tiny_exaone())
+    assert levels == LEVELS
+    names = mod.col_names(levels)
+    assert len(names) == 15
+    assert names[:2] == ["q0.1_h1", "q0.1_h2"] and names[-1] == "q0.9_h5"
+
+
+def test_exaone_quantiles_shape_sorted_and_batch_stable():
+    m = tiny_exaone()
+    ctx = [np.random.default_rng(i).normal(size=40).astype(np.float32) for i in range(5)]
+    q, levels = tsfm.exaone_quantiles(m, ctx, 5, 2)
+    assert q.shape == (5, 5, 3) and levels == LEVELS
+    assert (np.diff(q, axis=-1) >= 0).all()
+    q1, _ = tsfm.exaone_quantiles(m, ctx, 5, 5)
+    np.testing.assert_allclose(q, q1, atol=1e-5)
+
+
+def test_exaone_hidden_pools_last_block_input():
+    m = tiny_exaone()
+    ctx = [np.random.default_rng(i).normal(size=64).astype(np.float32) for i in range(3)]
+    got = []
+    hook = m.encoder.block[-1].register_forward_pre_hook(lambda mod, a: got.append(a[0].detach()))
+    with torch.no_grad():
+        m(context=torch.from_numpy(np.stack(ctx)), num_output_patches=1)
+    hook.remove()
+    h = got[0]
+    assert h.shape == (3, 6, 32)
+    mean, last = tsfm.exaone_hidden(m, ctx)
+    np.testing.assert_allclose(mean, h.mean(dim=1).numpy(), atol=1e-5)
+    np.testing.assert_allclose(last, h[:, 3].numpy(), atol=1e-5)
+    q, levels, mean2, last2 = tsfm.exaone_quantiles(m, ctx, 5, hidden=True)
+    np.testing.assert_allclose(mean2, mean, atol=1e-6)
+    np.testing.assert_allclose(last2, last, atol=1e-6)
+    assert not m.encoder.block[-1]._forward_pre_hooks
+
+
+def test_exaone_run_writes_quantiles_and_float16_embeddings(tmp_path, monkeypatch):
+    mod = load_script()
+    wide = toy_wide()
+    monkeypatch.setattr(harness, "load_wide", lambda path: wide)
+    monkeypatch.setattr(tsfm, "load_exaone", lambda device: tiny_exaone())
+    mod.run(run_args(tmp_path, backbone="exaone", embed=True, limit=12))
+    q = pd.read_parquet(tmp_path / "exaone_lpk1_c64_n12.parquet")
+    assert list(q.columns) == mod.col_names(LEVELS) and len(q) == 12 and (q.dtypes == np.float32).all()
+    for kind in ["emb", "emblast"]:
+        df = pd.read_parquet(tmp_path / f"exaone_{kind}_lpk1_c64_n12.parquet")
+        assert list(df.columns) == [f"e{i}" for i in range(32)] and (df.dtypes == np.float16).all()
+        assert df.index.equals(q.index)
