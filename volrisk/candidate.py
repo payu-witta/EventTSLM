@@ -235,6 +235,10 @@ def sequences(wide, ext, panel, window, market_wide=None):
     return out
 
 
+def static_cols(X, static):
+    return list(X.columns) if static == "all" else static
+
+
 def need(X, names, model):
     miss = [n for n in names if n not in X.columns]
     if miss:
@@ -374,14 +378,15 @@ def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
 
 def fit_emb(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed):
     e = cfg["emb"]
-    need(X_tr, e["static"], "emb")
-    need(X_va, e["static"], "emb")
+    st = static_cols(X_tr, e["static"])
+    need(X_tr, st, "emb")
+    need(X_va, st, "emb")
     ea = S_tr.to_numpy(np.float32)
     eb = S_va.to_numpy(np.float32)
     mu = np.nanmean(ea[fit], axis=0, dtype=np.float64).astype(np.float32)
     sd = np.nanstd(ea[fit], axis=0, dtype=np.float64).astype(np.float32)
     sd[sd == 0] = 1.0
-    sa, sb = design(X_tr[e["static"]], X_va[e["static"]], fit)
+    sa, sb = design(X_tr[st], X_va[st], fit)
     a = np.column_stack([np.nan_to_num((ea - mu) / sd), sa])
     b = np.column_stack([np.nan_to_num((eb - mu) / sd), sb])
     pf, pt, pv, epoch = train_net(a, y, rv, fit, tail, b, e, cfg["loss"], seed)
@@ -412,9 +417,10 @@ def fit_gru(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed):
     torch.manual_seed(seed)
     np.random.seed(seed)
     g = cfg["gru"]
-    need(X_tr, g["static"], "gru")
-    need(X_va, g["static"], "gru")
-    a, b = design(X_tr[g["static"]], X_va[g["static"]], fit)
+    st = static_cols(X_tr, g["static"])
+    need(X_tr, st, "gru")
+    need(X_va, st, "gru")
+    a, b = design(X_tr[st], X_va[st], fit)
     mu_s = np.nanmean(S_tr[fit], axis=(0, 1), dtype=np.float64).astype(np.float32)
     sd_s = np.nanstd(S_tr[fit], axis=(0, 1), dtype=np.float64).astype(np.float32)
     sd_s[sd_s == 0] = 1.0

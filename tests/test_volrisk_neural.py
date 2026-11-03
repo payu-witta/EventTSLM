@@ -962,3 +962,10 @@ def test_child_emb_missing_rows_raise(rv, tmp_path, monkeypatch, toy, feats):
     e = pd.DataFrame(1.0, index=panel.index, columns=["e0", "e1"]).astype("float16")
     with pytest.raises(ValueError, match="4 panel rows missing from toyemb.parquet"):
         child_run(rv, tmp_path, monkeypatch, toy, feats, {"model": "emb", "emb.cache": "toyemb"}, {"toyemb": e.iloc[4:]})
+
+
+def test_static_all_uses_every_feature_column():
+    X = pd.DataFrame({"a": [1.0, 2.0], "b": [3.0, 4.0]})
+    assert candidate.static_cols(X, "all") == ["a", "b"]
+    assert candidate.static_cols(X, ["b"]) == ["b"]
+    assert candidate.static_cols(X, []) == []
