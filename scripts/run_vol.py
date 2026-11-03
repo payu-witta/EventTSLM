@@ -1,9 +1,10 @@
 import os
 
 os.environ["OMP_NUM_THREADS"] = "8"
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ["CUDA_VISIBLE_DEVICES"] = "0" if os.environ.get("VOLRISK_DEVICE") == "cuda" else ""
 
 import argparse
+import contextlib
 import hashlib
 import json
 import subprocess
@@ -16,7 +17,7 @@ import pandas as pd
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
-from volrisk import candidate, harness
+from volrisk import candidate, gpulock, harness
 
 runs = root / "runs" / "volrisk"
 ledger = root / "DONOTCOMMIT" / "trials.tsv"
@@ -199,12 +200,14 @@ def cmd_child(args):
     y = panel["y"].to_numpy()
     rv = panel["rv_fwd"].to_numpy()
     dates = panel.index.get_level_values("date")
+    S = candidate.sequences(wide, ext, panel, cfg["gru"]["window"]) if cfg["model"] == "gru" else None
     out = runs / f"trials{harness.HSUF}" / args.name
     frames = {}
     info = {}
     for year, tr, va in [f for f in harness.folds(panel) if f[0] in args.folds]:
         base_tr, base_va = load_bases(year, panel, tr, va, cfg)
-        f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X[va], cfg, args.seed, base_va=base_va, base_tr=base_tr)
+        seq = {} if S is None else {"S_tr": S[tr], "S_va": S[va]}
+        f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X[va], cfg, args.seed, base_va=base_va, base_tr=base_tr, **seq)
         df = pd.DataFrame({"rv_fwd": rv[va], "cand": f}, index=panel.index[va])
         df.to_parquet(out / f"forecasts_{year}.parquet")
         df[["har_pooled", "garch"]] = base_va[["har_pooled", "garch"]].to_numpy()
@@ -271,6 +274,11 @@ def cmd_nested(args):
 
 
 def cmd_trial(args):
+    cuda = getattr(args, "device", "cpu") == "cuda"
+    if cuda and gpulock.LOCK.exists():
+        print("gpu lock held")
+        print(gpulock.LOCK.read_text(encoding="utf-8"))
+        sys.exit(1)
     out = runs / f"trials{harness.HSUF}" / args.name
     out.mkdir(parents=True)
     overrides = parse_sets(args.sets)
@@ -280,16 +288,24 @@ def cmd_trial(args):
     head = git_head()
     cmd = [sys.executable, str(Path(__file__).resolve()), "_trial_child", "--name", args.name, "--seed", str(args.seed), "--config", str(out / "config.json"), "--folds"] + [str(f) for f in args.folds]
     tag = f" timeout={args.timeout}" if args.timeout != TIMEOUT else ""
+    env = os.environ | {"VOLRISK_DEVICE": "cuda", "CUDA_VISIBLE_DEVICES": "0"} if cuda else None
+    lock = gpulock.gpu(f"trial {args.name}", args.timeout / 60) if cuda else contextlib.nullcontext()
     t0 = time.time()
     err = ""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+        with lock:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout, env=env)
         (out / "stdout.txt").write_text(p.stdout, encoding="utf-8")
         if p.returncode:
             err = p.stderr or f"exit code {p.returncode}"
     except subprocess.TimeoutExpired:
         err = f"timeout after {args.timeout} s"
+    except RuntimeError as e:
+        print(e)
+        sys.exit(1)
     row["runtime_s"] = round(time.time() - t0, 1)
+    if cuda:
+        tag += f" device=cuda gpu_min={row['runtime_s'] / 60:.1f}"
     if err:
         (out / "crash.log").write_text(err, encoding="utf-8")
         row |= {"status": "crash", "note": f"head={head} chain={args.chain} see runs/volrisk/trials{harness.HSUF}/{args.name}/crash.log" + tag}
@@ -327,6 +343,7 @@ if __name__ == "__main__":
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--chain", default="agent")
     t.add_argument("--timeout", type=int, default=TIMEOUT)
+    t.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     t.add_argument("--set", dest="sets", action="append", default=[])
     c = sub.add_parser("_trial_child")
     c.add_argument("--name", required=True)

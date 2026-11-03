@@ -1,4 +1,5 @@
 import copy
+import os
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
@@ -16,6 +17,7 @@ CONFIG = {
     "early_stop": 200,
     "ridge_alphas": [0.1, 1.0, 10.0, 100.0],
     "mlp": {"hidden": 64, "epochs": 200, "lr": 1e-3, "batch": 4096, "patience": 20},
+    "gru": {"hidden": 64, "window": 66, "epochs": 60, "lr": 1e-3, "batch": 1024, "patience": 8, "static": []},
     "avg_with": [],
     "base": None,
     "base_feature": False,
@@ -42,6 +44,7 @@ EXTRAS = {
 }
 
 ALL = [c for g in (GROUPS, EXTRAS) for v in g.values() for c in v]
+SEQ = ["lrv1", "lpk1", "lgap1", "r1", "mkt_lrv1", "lvix", "spx_lrv1"]
 FINITE = ["dow", "month", "span_days", "ticker_id", "since_er", "to_er_est", "er5_est"]
 
 
@@ -198,6 +201,33 @@ def features(wide, ext, panel, events_path="data/events/events.parquet", market_
     return X
 
 
+def sequences(wide, ext, panel, window, market_wide=None):
+    if window > harness.WARMUP:
+        raise ValueError(f"window {window} exceeds the warm-up {harness.WARMUP}")
+    cols = wide["aclose"].columns
+    o, h, l, c = wide["aopen"], wide["ahigh"], wide["alow"], wide["aclose"]
+    r = harness.log_returns(wide)
+    rm = r if market_wide is None else harness.log_returns(market_wide).reindex(c.index)
+    m = rm.mean(axis=1)
+    d = {
+        "lrv1": l5(r**2),
+        "lpk1": l5(pk(h, l)),
+        "lgap1": l5(np.log(o / c.shift(1)) ** 2),
+        "r1": r,
+        "mkt_lrv1": l5(m**2),
+        "lvix": np.log(ext["vix_close"]),
+        "spx_lrv1": l5(np.log(ext["spx_close"]).diff() ** 2)
+    }
+    rows = panel["pos"].to_numpy()[:, None] + np.arange(1 - window, 1)
+    cp = cols.get_indexer(panel.index.get_level_values("ticker"))[:, None]
+    out = np.empty((len(panel), window, len(SEQ)), dtype=np.float32)
+    for j, k in enumerate(SEQ):
+        v = d[k].to_numpy(float)
+        out[:, :, j] = v[rows, cp] if v.ndim == 2 else v[rows]
+    out[~np.isfinite(out)] = np.nan
+    return out
+
+
 def need(X, names, model):
     miss = [n for n in names if n not in X.columns]
     if miss:
@@ -278,6 +308,13 @@ def fit_resid(X_tr, y, rv, fit, tail, X_va, cfg, seed):
     return c * np.exp(pred), c * np.exp(h[tail] + bst.predict(x[tail], num_iteration=it)), {"best_iter": int(it)}
 
 
+def loss_fn(out, yc, rv, mu, loss):
+    if loss == "gamma":
+        lf = out + mu
+        return ((rv + harness.EPS) * torch.exp(-lf) + lf).mean()
+    return ((out - yc) ** 2).mean()
+
+
 def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
     torch.set_num_threads(8)
     torch.manual_seed(seed)
@@ -287,7 +324,8 @@ def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
     mu = y[fit].mean()
     xa = torch.tensor(a, dtype=torch.float32)
     ya = torch.tensor(y - mu, dtype=torch.float32)
-    xf, yf, xt, yt = xa[fit], ya[fit], xa[tail], ya[tail]
+    ra = torch.tensor(rv, dtype=torch.float32)
+    xf, yf, rf, xt, yt, rt = xa[fit], ya[fit], ra[fit], xa[tail], ya[tail], ra[tail]
     net = torch.nn.Sequential(torch.nn.Linear(a.shape[1], m["hidden"]), torch.nn.ReLU(), torch.nn.Linear(m["hidden"], m["hidden"]), torch.nn.ReLU(), torch.nn.Linear(m["hidden"], 1))
     opt = torch.optim.Adam(net.parameters(), lr=m["lr"])
     gen = torch.Generator().manual_seed(seed)
@@ -297,10 +335,10 @@ def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
         for i in range(0, len(xf), m["batch"]):
             j = perm[i:i + m["batch"]]
             opt.zero_grad()
-            ((net(xf[j]).squeeze(1) - yf[j]) ** 2).mean().backward()
+            loss_fn(net(xf[j]).squeeze(1), yf[j], rf[j], mu, cfg["loss"]).backward()
             opt.step()
         with torch.no_grad():
-            v = float(((net(xt).squeeze(1) - yt) ** 2).mean())
+            v = float(loss_fn(net(xt).squeeze(1), yt, rt, mu, cfg["loss"]))
         if v < best:
             best, wait, epoch, state = v, 0, e + 1, copy.deepcopy(net.state_dict())
         else:
@@ -312,11 +350,81 @@ def fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed):
         pf = net(xf).squeeze(1).numpy().astype(float) + mu
         pt = net(xt).squeeze(1).numpy().astype(float) + mu
         pv = net(torch.tensor(b, dtype=torch.float32)).squeeze(1).numpy().astype(float) + mu
+    info = {"epochs": epoch, "loss": cfg["loss"]}
+    if cfg["loss"] == "gamma":
+        return np.exp(pv), np.exp(pt), info
     c = harness.calibrate(rv[fit], np.exp(pf))
-    return c * np.exp(pv), c * np.exp(pt), {"epochs": epoch}
+    return c * np.exp(pv), c * np.exp(pt), info
 
 
-def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None):
+class GRUNet(torch.nn.Module):
+    def __init__(self, n_in, n_static, hidden):
+        super().__init__()
+        self.gru = torch.nn.GRU(n_in, hidden, batch_first=True)
+        self.head = torch.nn.Sequential(torch.nn.Linear(hidden + n_static, hidden), torch.nn.ReLU(), torch.nn.Linear(hidden, 1))
+
+    def forward(self, s, x):
+        o, _ = self.gru(s)
+        return self.head(torch.cat([o[:, -1], x], dim=1)).squeeze(1)
+
+
+def batched(net, s, x):
+    with torch.no_grad():
+        return torch.cat([net(s[i:i + 8192], x[i:i + 8192]) for i in range(0, len(s), 8192)])
+
+
+def fit_gru(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed):
+    dev = os.environ.get("VOLRISK_DEVICE", "cpu")
+    if dev == "cpu":
+        torch.set_num_threads(8)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    g = cfg["gru"]
+    need(X_tr, g["static"], "gru")
+    need(X_va, g["static"], "gru")
+    a, b = design(X_tr[g["static"]], X_va[g["static"]], fit)
+    mu_s = np.nanmean(S_tr[fit], axis=(0, 1), dtype=np.float64).astype(np.float32)
+    sd_s = np.nanstd(S_tr[fit], axis=(0, 1), dtype=np.float64).astype(np.float32)
+    sd_s[sd_s == 0] = 1.0
+    sa = np.nan_to_num((S_tr - mu_s) / sd_s)
+    sv = np.nan_to_num((S_va - mu_s) / sd_s)
+    mu = float(y[fit].mean())
+
+    def put(v):
+        return torch.tensor(v, dtype=torch.float32, device=dev)
+
+    sf, xf, yf, rf = put(sa[fit]), put(a[fit]), put(y[fit] - mu), put(rv[fit])
+    st, xt, yt, rt = put(sa[tail]), put(a[tail]), put(y[tail] - mu), put(rv[tail])
+    net = GRUNet(len(SEQ), a.shape[1], g["hidden"]).to(dev)
+    opt = torch.optim.Adam(net.parameters(), lr=g["lr"])
+    gen = torch.Generator().manual_seed(seed)
+    best, wait, epoch, state = np.inf, 0, 0, None
+    for e in range(g["epochs"]):
+        perm = torch.randperm(len(sf), generator=gen).to(dev)
+        for i in range(0, len(sf), g["batch"]):
+            j = perm[i:i + g["batch"]]
+            opt.zero_grad()
+            loss_fn(net(sf[j], xf[j]), yf[j], rf[j], mu, cfg["loss"]).backward()
+            opt.step()
+        v = float(loss_fn(batched(net, st, xt), yt, rt, mu, cfg["loss"]))
+        if v < best:
+            best, wait, epoch, state = v, 0, e + 1, copy.deepcopy(net.state_dict())
+        else:
+            wait += 1
+            if wait >= g["patience"]:
+                break
+    net.load_state_dict(state)
+    pt = batched(net, st, xt).cpu().numpy().astype(float) + mu
+    pv = batched(net, put(sv), put(b)).cpu().numpy().astype(float) + mu
+    info = {"epochs": epoch, "device": dev, "loss": cfg["loss"]}
+    if cfg["loss"] == "gamma":
+        return np.exp(pv), np.exp(pt), info
+    pf = batched(net, sf, xf).cpu().numpy().astype(float) + mu
+    c = harness.calibrate(rv[fit], np.exp(pf))
+    return c * np.exp(pv), c * np.exp(pt), info
+
+
+def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None, S_tr=None, S_va=None):
     fit, tail = harness.inner_split(dates_tr, pd.DatetimeIndex(dates_tr).unique().sort_values())
     y = np.asarray(y_tr, dtype=float)
     rv = np.asarray(rv_tr, dtype=float)
@@ -343,6 +451,10 @@ def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base
         f, ft, info = fit_resid(X_tr, y, rv, fit, tail, X_va, cfg, seed)
     elif model == "mlp":
         f, ft, info = fit_mlp(X_tr, y, rv, fit, tail, X_va, cfg, seed)
+    elif model == "gru":
+        if S_tr is None or S_va is None:
+            raise ValueError("gru needs S_tr and S_va")
+        f, ft, info = fit_gru(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed)
     else:
         raise ValueError(f"unknown model {model}")
     if cfg["base"]:
