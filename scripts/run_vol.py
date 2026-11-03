@@ -166,14 +166,16 @@ def cmd_baselines(args):
     todo = [f for f in harness.folds(panel) if f[0] in args.folds]
     out = runs / f"baselines{harness.HSUF}"
     out.mkdir(parents=True, exist_ok=True)
+    X = candidate.features(wide, ext, panel, root / "data" / "events" / "events.parquet")
     frames = {}
     for year, tr, va in todo:
-        fc = harness.run_baselines(wide, panel, tr, va)
+        fc = harness.run_baselines(wide, panel, tr, va, X)
         fc.insert(0, "rv_fwd", panel["rv_fwd"].to_numpy()[va])
         fc.to_parquet(out / f"forecasts_{year}.parquet")
         frames[year] = fc
         print(f"fold {year}: {len(fc)} rows", flush=True)
-    metrics = {c: eval_rows(frames, c, None if c == "har_pooled" else "har_pooled") for c in harness.COLS}
+    cols = [c for c in next(iter(frames.values())).columns if c != "rv_fwd"]
+    metrics = {c: eval_rows(frames, c, None if c == "har_pooled" else "har_pooled") for c in cols}
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     md = "# Baselines\n\n" + "\n".join(f"## {c}\n\n{table_md(rows)}" for c, rows in metrics.items())
     (out / "table.md").write_text(md, encoding="utf-8")
@@ -277,19 +279,20 @@ def cmd_trial(args):
     row = {"trial": args.name, "hypothesis": args.hypothesis, "code_hash": code_hash(), "config_hash": config_hash(cfg), "fold_qlike": "NA", "pooled_qlike": "NA", "interval": "NA", "seed": args.seed}
     head = git_head()
     cmd = [sys.executable, str(Path(__file__).resolve()), "_trial_child", "--name", args.name, "--seed", str(args.seed), "--config", str(out / "config.json"), "--folds"] + [str(f) for f in args.folds]
+    tag = f" timeout={args.timeout}" if args.timeout != TIMEOUT else ""
     t0 = time.time()
     err = ""
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
         (out / "stdout.txt").write_text(p.stdout, encoding="utf-8")
         if p.returncode:
             err = p.stderr or f"exit code {p.returncode}"
     except subprocess.TimeoutExpired:
-        err = f"timeout after {TIMEOUT} s"
+        err = f"timeout after {args.timeout} s"
     row["runtime_s"] = round(time.time() - t0, 1)
     if err:
         (out / "crash.log").write_text(err, encoding="utf-8")
-        row |= {"status": "crash", "note": f"head={head} chain={args.chain} see runs/volrisk/trials{harness.HSUF}/{args.name}/crash.log"}
+        row |= {"status": "crash", "note": f"head={head} chain={args.chain} see runs/volrisk/trials{harness.HSUF}/{args.name}/crash.log" + tag}
         append_ledger(ledger, row)
         print(f"{args.name}: crash")
         return
@@ -298,7 +301,7 @@ def cmd_trial(args):
     g = res["rows_garch"][-1]
     row["fold_qlike"], row["pooled_qlike"], row["interval"] = summary(rows)
     ok, first = judge(rows, args.chain, args.name, overrides)
-    row |= {"status": "keep" if ok else "discard", "note": f"head={head} chain={args.chain} vs_garch={g['rel_pct']:.2f} [{g['lo_pct']:.2f},{g['hi_pct']:.2f}] info={info_note(res['info'])}" + (" first incumbent" if first else "")}
+    row |= {"status": "keep" if ok else "discard", "note": f"head={head} chain={args.chain} vs_garch={g['rel_pct']:.2f} [{g['lo_pct']:.2f},{g['hi_pct']:.2f}] info={info_note(res['info'])}" + (" first incumbent" if first else "") + tag}
     append_ledger(ledger, row)
     print(f"{args.name}: {row['status']} pooled_qlike {row['pooled_qlike']} interval {row['interval']}")
 
@@ -323,6 +326,7 @@ if __name__ == "__main__":
     t.add_argument("--folds", type=int, nargs="+", default=harness.FOLD_YEARS)
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--chain", default="agent")
+    t.add_argument("--timeout", type=int, default=TIMEOUT)
     t.add_argument("--set", dest="sets", action="append", default=[])
     c = sub.add_parser("_trial_child")
     c.add_argument("--name", required=True)

@@ -1,5 +1,6 @@
 import importlib
 import inspect
+import sys
 import numpy as np
 import pandas as pd
 import pytest
@@ -573,3 +574,94 @@ def test_run_baselines_columns(big):
     assert list(out.columns) == ["rv5", "rv22", "ewma", "har_ticker", "har_pooled", "garch", "lgb_har"]
     assert out.index.equals(panel.index[va])
     assert np.isfinite(out.to_numpy()).all() and (out.to_numpy() > 0).all()
+
+
+def test_cal_design_columns_and_buckets():
+    since = [0, 5, 6, 21, 22, 42, 43, 63, 64, 130]
+    n = len(since)
+    idx = pd.MultiIndex.from_product([pd.date_range("2020-01-01", periods=n), ["AAA"]], names=["date", "ticker"])
+    panel = pd.DataFrame({"y": 0.0, "rv_fwd": 1.0}, index=idx)
+    X = pd.DataFrame({"lrv1": 1.0, "lrv5": 2.0, "lrv22": 3.0, "lvix": 4.0, "er5_est": 1.0, "since_er": since}, index=idx)
+    x = h.cal_design(panel, X)
+    assert x.shape == (n, 1 + 5 + 4)
+    assert (x[:, 0] == 1).all() and (x[:, 1:6] == [1, 2, 3, 4, 1]).all()
+    want = np.zeros((n, 4))
+    for i, b in enumerate([0, 0, 1, 1, 2, 2, 3, 3, -1, -1]):
+        if b >= 0:
+            want[i, b] = 1
+    assert (x[:, 6:] == want).all()
+
+
+def test_har_cal_recovers_an_exactly_linear_target():
+    rng = np.random.default_rng(0)
+    dates = pd.date_range("2020-01-01", periods=80)
+    idx = pd.MultiIndex.from_product([dates, ["AAA", "BBB", "CCC"]], names=["date", "ticker"])
+    n = len(idx)
+    X = pd.DataFrame({"lrv1": rng.normal(size=n), "lrv5": rng.normal(size=n), "lrv22": rng.normal(size=n), "lvix": rng.normal(size=n), "er5_est": rng.integers(0, 2, n).astype(float), "since_er": rng.integers(0, 130, n)}, index=idx)
+    panel = pd.DataFrame({"y": 0.0, "rv_fwd": 0.0}, index=idx)
+    x = h.cal_design(panel, X)
+    beta = rng.normal(size=x.shape[1]) * 0.3
+    y = x @ beta
+    panel["y"] = y
+    panel["rv_fwd"] = np.exp(y) - h.EPS
+    train = np.asarray(idx.get_level_values("date") < dates[60])
+    f = h.bl_har_cal(panel, X, train, ~train)
+    np.testing.assert_allclose(f, np.exp(y[~train]), rtol=1e-8)
+
+
+def cal_x(panel, lvix=0.5, er=0.0, since=130):
+    return pd.DataFrame({"lrv1": panel["lrv1"], "lrv5": panel["lrv5"], "lrv22": panel["lrv22"], "lvix": lvix, "er5_est": er, "since_er": since}, index=panel.index)
+
+
+def test_har_cal_matches_har_pooled_when_extras_are_inert(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    f = h.bl_har_cal(panel, cal_x(panel), tr, va)
+    np.testing.assert_allclose(f, h.bl_har_pooled(panel, tr, va), rtol=1e-8)
+
+
+def test_har_cal_recovers_shifted_target(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    rng = np.random.default_rng(0)
+    X = cal_x(panel)
+    X["lvix"] = rng.normal(size=len(X))
+    X["since_er"] = rng.integers(0, 130, len(X))
+    x = h.cal_design(panel, X)
+    y = x @ (rng.normal(size=x.shape[1]) * 0.1) + np.where((X["since_er"] >= 6) & (X["since_er"] <= 21), 1.0, 0.0) + 0.5 * X["lvix"].to_numpy()
+    shifted = panel.assign(y=y, rv_fwd=np.exp(y) - h.EPS)
+    np.testing.assert_allclose(h.bl_har_cal(shifted, X, tr, va), np.exp(y[va]), rtol=1e-8)
+
+
+def test_run_baselines_with_x_appends_har_cal(big):
+    w, panel = big
+    _, tr, va = h.folds(panel, [2018])[0]
+    plain = h.run_baselines(w, panel, tr, va)
+    out = h.run_baselines(w, panel, tr, va, cal_x(panel))
+    assert list(out.columns) == h.COLS + ["har_cal"]
+    assert np.isfinite(out.to_numpy()).all() and (out.to_numpy() > 0).all()
+    pd.testing.assert_frame_equal(out[h.COLS], plain)
+
+
+def test_load_fresh_guard_and_log(tmp_path, close, monkeypatch):
+    path = tmp_path / "raw.parquet"
+    toy_long(close).to_parquet(path)
+    log = tmp_path / "logs" / "fresh_reads.log"
+    monkeypatch.delenv("VOLRISK_FRESH_CONFIRMATION", raising=False)
+    monkeypatch.setenv("VOLRISK_CONFIRMATION", "1")
+    with pytest.raises(RuntimeError, match="fresh universe reads are locked"):
+        h.load_fresh(str(path), log)
+    monkeypatch.setenv("VOLRISK_FRESH_CONFIRMATION", "0")
+    with pytest.raises(RuntimeError, match="fresh universe reads are locked"):
+        h.load_fresh(str(path), log)
+    assert not log.exists()
+    monkeypatch.setenv("VOLRISK_FRESH_CONFIRMATION", "1")
+    out = h.load_fresh(str(path), log)
+    assert sorted(out) == sorted(h.load_wide(str(path)))
+    assert list(out["aclose"].columns) == ["AAA", "MMM", "ZZZ"]
+    h.load_fresh(str(path), log)
+    lines = log.read_text().splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        stamp, argv, logged = line.split("\t")
+        assert pd.Timestamp(stamp).tzinfo is not None and argv == " ".join(sys.argv) and logged == str(path)

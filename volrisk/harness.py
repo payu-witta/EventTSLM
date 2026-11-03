@@ -1,4 +1,6 @@
 import os
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -18,6 +20,8 @@ LAMBDA = 0.94
 FIELDS = ["open", "high", "low", "close", "adj_close", "volume"]
 COLS = ["rv5", "rv22", "ewma", "har_ticker", "har_pooled", "garch", "lgb_har"]
 HAR = ["lrv1", "lrv5", "lrv22"]
+CAL_BUCKETS = [(0, 5), (6, 21), (22, 42), (43, 63)]
+CAL_COLS = ["lrv1", "lrv5", "lrv22", "lvix", "er5_est"]
 
 garch_bad = []
 
@@ -103,6 +107,16 @@ def confirmation_panel(panel):
 def load_holdout(path="data/prices/holdout/raw.parquet"):
     if not confirmation_enabled():
         raise RuntimeError("holdout reads are locked")
+    return load_wide(path)
+
+
+def load_fresh(path="data/prices/fresh/raw.parquet", log=None):
+    if os.environ.get("VOLRISK_FRESH_CONFIRMATION") != "1":
+        raise RuntimeError("fresh universe reads are locked")
+    log = Path(log) if log else Path(__file__).resolve().parents[1] / "DONOTCOMMIT" / "fresh_reads.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a", encoding="utf-8", newline="\n") as f:
+        f.write(f"{datetime.now(timezone.utc).isoformat()}\t{' '.join(sys.argv)}\t{path}\n")
     return load_wide(path)
 
 
@@ -218,6 +232,25 @@ def bl_har_pooled(panel, train, val):
     return c * np.exp(x[val] @ b)
 
 
+def cal_design(panel, X):
+    tk = pd.get_dummies(panel.index.get_level_values("ticker")).to_numpy(float)
+    s = X["since_er"].to_numpy(float)
+    b = np.column_stack([(s >= lo) & (s <= hi) for lo, hi in CAL_BUCKETS]).astype(float)
+    return np.column_stack([tk, X[CAL_COLS].to_numpy(float), b])
+
+
+def har_cal_fit(panel, X, train):
+    x = cal_design(panel, X)
+    b = np.linalg.lstsq(x[train], panel["y"].to_numpy()[train], rcond=None)[0]
+    c = calibrate(panel["rv_fwd"].to_numpy()[train], np.exp(x[train] @ b))
+    return x, b, c
+
+
+def bl_har_cal(panel, X, train, val):
+    x, b, c = har_cal_fit(panel, X, train)
+    return c * np.exp(x[val] @ b)
+
+
 def garch_var(r, t, year, start):
     first = r.index[r.index.searchsorted(pd.Timestamp(year=year, month=1, day=1))]
     am = arch_model(r[t], mean="Zero", vol="GARCH", p=1, q=1, dist="t")
@@ -280,9 +313,13 @@ def bl_lgb_har(panel, train, val, seed=0, rounds=2000):
     return lgb_predict(x[train], panel["y"].to_numpy()[train], panel["rv_fwd"].to_numpy()[train], fit, tail, x[val], params, rounds, 100)[0]
 
 
-def run_baselines(wide, panel, train, val):
+def run_baselines(wide, panel, train, val, X=None):
     out = [bl_rv5(panel, val), bl_rv22(panel, val), bl_ewma(panel, val), bl_har_ticker(panel, train, val), bl_har_pooled(panel, train, val), bl_garch(wide, panel, train, val), bl_lgb_har(panel, train, val)]
-    return pd.DataFrame(dict(zip(COLS, out)), index=panel.index[val])
+    cols = COLS
+    if X is not None:
+        out.append(bl_har_cal(panel, X, train, val))
+        cols = COLS + ["har_cal"]
+    return pd.DataFrame(dict(zip(cols, out)), index=panel.index[val])
 
 
 def block_bootstrap(delta, block=2 * H, n=2000, seed=0):

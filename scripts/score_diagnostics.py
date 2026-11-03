@@ -17,26 +17,10 @@ import score_confirmation as sc
 from volrisk import candidate, harness
 
 NAMES = ["u030", "u009"]
-BUCKETS = [(0, 5), (6, 21), (22, 42), (43, 63)]
-REGRESSORS = ["lrv1", "lrv5", "lrv22", "lvix", "er5_est"]
 PAIRS = [("u030", "har_cal"), ("u009", "har_cal"), ("har_cal", "garch"), ("har_cal", "har_pooled"), ("u030_noer", "u030"), ("u009_noer", "u009"), ("u030_noer", "har_cal"), ("u030_noer", "garch"), ("u009_noer", "garch")]
 MODELS = ["u030", "u009", "u030_noer", "u009_noer", "har_cal", "garch", "har_pooled"]
 FOOTER = "Registered diagnostic on the spent 2022 axes under D17, no selection step, not a pass or fail test, cannot change the confirmed claim. Rows overlap in time and share market dates."
 HYPOTHESIS = "amendment 3 earnings-aware benchmark and earnings-feature ablation on the 2022 axes"
-
-
-def cal_design(panel, X):
-    tk = pd.get_dummies(panel.index.get_level_values("ticker")).to_numpy(float)
-    s = X["since_er"].to_numpy(float)
-    b = np.column_stack([(s >= lo) & (s <= hi) for lo, hi in BUCKETS]).astype(float)
-    return np.column_stack([tk, X[REGRESSORS].to_numpy(float), b])
-
-
-def har_cal(panel, X, train, val):
-    x = cal_design(panel, X)
-    b = np.linalg.lstsq(x[train], panel["y"].to_numpy()[train], rcond=None)[0]
-    c = harness.calibrate(panel["rv_fwd"].to_numpy()[train], np.exp(x[train] @ b))
-    return c * np.exp(x[val] @ b)
 
 
 def axis_frame(name, j, cfgs, saved):
@@ -49,7 +33,7 @@ def axis_frame(name, j, cfgs, saved):
     cols = {"rv_fwd": rv}
     cols |= {n: s[f"cand_{n}"].to_numpy() for n in NAMES}
     cols |= {f"{n}_noer": sc.fit_cand(j, noer[n]) for n in NAMES}
-    cols["har_cal"] = har_cal(j["pv"], j["Xt"], j["mt"], j["mv"])
+    cols["har_cal"] = harness.bl_har_cal(j["pv"], j["Xt"], j["mt"], j["mv"])
     cols |= {c: s[c].to_numpy() for c in ("garch", "har_pooled")}
     return pd.DataFrame(cols, index=idx)[["rv_fwd"] + MODELS]
 

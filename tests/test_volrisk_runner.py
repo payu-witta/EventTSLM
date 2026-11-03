@@ -141,7 +141,7 @@ def test_random_search_dry_run_writes_configs(tmp_path, monkeypatch):
     assert not called
 
 
-def run_trial(rv, tmp_path, monkeypatch, name, chain, q, fail=False, suf=""):
+def run_trial(rv, tmp_path, monkeypatch, name, chain, q, fail=False, suf="", timeout=None, kws=None):
     monkeypatch.setattr(rv, "ledger", tmp_path / "trials.tsv")
     monkeypatch.setattr(rv, "git_head", lambda: "abc1234")
     monkeypatch.setattr(rv, "code_hash", lambda: "c0de")
@@ -149,6 +149,8 @@ def run_trial(rv, tmp_path, monkeypatch, name, chain, q, fail=False, suf=""):
 
     def fake(cmd, **kw):
         seen["cmd"] = cmd
+        if kws is not None:
+            kws.append(kw)
         out = tmp_path / f"trials{suf}" / name
         if not fail:
             g = mk_rows(q)[-1] | {"rel_pct": -1.5, "lo_pct": -2.0, "hi_pct": -1.0}
@@ -156,7 +158,7 @@ def run_trial(rv, tmp_path, monkeypatch, name, chain, q, fail=False, suf=""):
         return SimpleNamespace(returncode=1 if fail else 0, stdout="", stderr="boom")
 
     monkeypatch.setattr(rv.subprocess, "run", fake)
-    args = SimpleNamespace(name=name, hypothesis="h", folds=[2017, 2018, 2019], seed=0, chain=chain, sets=["params.num_leaves=63", "loss=gamma"])
+    args = SimpleNamespace(name=name, hypothesis="h", folds=[2017, 2018, 2019], seed=0, chain=chain, sets=["params.num_leaves=63", "loss=gamma"], timeout=timeout or rv.TIMEOUT)
     rv.cmd_trial(args)
     return seen["cmd"], [r.split("\t") for r in (tmp_path / "trials.tsv").read_text().splitlines()]
 
@@ -171,6 +173,33 @@ def test_trial_writes_config_and_ledger_note(rv, tmp_path, monkeypatch):
     assert "chain=agent" in row["note"] and "vs_garch=-1.50 [-2.00,-1.00]" in row["note"] and "info=2017:best_iter=5" in row["note"]
     inc = json.loads((tmp_path / "incumbent_agent.json").read_text())
     assert inc["overrides"] == {"params.num_leaves": 63, "loss": "gamma"}
+
+
+def test_trial_timeout_reaches_child_and_note(rv, tmp_path, monkeypatch):
+    kws = []
+    _, tsv = run_trial(rv, tmp_path, monkeypatch, "t1", "agent", [0.5, 0.5, 0.5], timeout=900, kws=kws)
+    assert kws[0]["timeout"] == 900
+    assert dict(zip(tsv[0], tsv[1]))["note"].endswith(" timeout=900")
+    kws = []
+    _, tsv = run_trial(rv, tmp_path, monkeypatch, "t2", "agent", [0.5, 0.5, 0.5], kws=kws)
+    assert kws[0]["timeout"] == rv.TIMEOUT
+    assert "timeout=" not in dict(zip(tsv[0], tsv[2]))["note"]
+
+
+def test_trial_timeout_expiry_is_logged_with_the_value(rv, tmp_path, monkeypatch):
+    monkeypatch.setattr(rv, "ledger", tmp_path / "trials.tsv")
+    monkeypatch.setattr(rv, "git_head", lambda: "abc1234")
+    monkeypatch.setattr(rv, "code_hash", lambda: "c0de")
+
+    def fake(cmd, **kw):
+        raise rv.subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(rv.subprocess, "run", fake)
+    rv.cmd_trial(SimpleNamespace(name="t1", hypothesis="h", folds=[2017], seed=0, chain="agent", sets=[], timeout=1200))
+    assert (tmp_path / "trials" / "t1" / "crash.log").read_text() == "timeout after 1200 s"
+    tsv = [r.split("\t") for r in (tmp_path / "trials.tsv").read_text().splitlines()]
+    row = dict(zip(tsv[0], tsv[1]))
+    assert row["status"] == "crash" and row["note"].endswith(" timeout=1200")
 
 
 def test_trial_crash_is_logged_without_touching_incumbent(rv, tmp_path, monkeypatch):
@@ -372,6 +401,40 @@ def test_nested_flow_with_stubs(rv, tmp_path, monkeypatch):
     assert row["trial"] == "n1" and row["status"] == "nested" and "chain=nested_holdout" in row["note"] and "pass=false" in row["note"]
     with pytest.raises(SystemExit):
         rv.cmd_nested(nested_args())
+
+
+def test_baselines_writes_har_cal_row_when_run_baselines_returns_eight_columns(rv, tmp_path, monkeypatch):
+    dates = pd.date_range("2017-01-02", periods=80)
+    idx = pd.MultiIndex.from_product([dates, ["A", "B"]], names=["date", "ticker"])
+    rng = np.random.default_rng(0)
+    panel = pd.DataFrame({"rv_fwd": rng.uniform(1e-4, 2e-3, len(idx))}, index=idx)
+    tr = np.arange(len(idx)) < 100
+    marker = object()
+    seen = {}
+
+    def baselines(wide, p, train, val, X=None):
+        seen["X"] = X
+        cols = harness.COLS + ["har_cal"]
+        return pd.DataFrame({c: p["rv_fwd"].to_numpy()[val] * rng.lognormal(0, 0.3, val.sum()) + 1e-4 for c in cols}, index=p.index[val])
+
+    monkeypatch.setattr(harness, "run_baselines", baselines)
+    monkeypatch.setattr(harness, "folds", lambda p: [(2017, tr, ~tr)])
+    monkeypatch.setattr(rv, "load", lambda: (None, panel, None))
+    monkeypatch.setattr(rv, "candidate", SimpleNamespace(CONFIG=rv.candidate.CONFIG, features=lambda w, ext, p, events: marker))
+    monkeypatch.setattr(rv, "ledger", tmp_path / "trials.tsv")
+    monkeypatch.setattr(rv, "git_head", lambda: "abc1234")
+    monkeypatch.setattr(rv, "code_hash", lambda: "c0de")
+    rv.cmd_baselines(SimpleNamespace(folds=[2017], note="n1"))
+    assert seen["X"] is marker
+    out = tmp_path / "baselines"
+    assert list(pd.read_parquet(out / "forecasts_2017.parquet").columns) == ["rv_fwd"] + harness.COLS + ["har_cal"]
+    assert list(json.loads((out / "metrics.json").read_text())) == harness.COLS + ["har_cal"]
+    assert "## har_cal" in (out / "table.md").read_text()
+    tsv = [r.split("\t") for r in (tmp_path / "trials.tsv").read_text().splitlines()]
+    rows = {r[0]: dict(zip(tsv[0], r)) for r in tsv[1:]}
+    assert list(rows) == ["baseline_" + c for c in harness.COLS + ["har_cal"]]
+    assert rows["baseline_har_cal"]["status"] == "baseline" and rows["baseline_har_cal"]["note"].endswith(" n1")
+    assert rows["baseline_har_cal"]["interval"] != "NA" and rows["baseline_har_pooled"]["interval"] == "NA"
 
 
 @pytest.fixture

@@ -111,39 +111,6 @@ def test_script_refuses_arguments(tmp_path):
     assert p.returncode != 0 and "no arguments accepted" in p.stderr
 
 
-def test_cal_design_columns_and_buckets(diag):
-    since = [0, 5, 6, 21, 22, 42, 43, 63, 64, 130]
-    n = len(since)
-    idx = pd.MultiIndex.from_product([pd.date_range("2020-01-01", periods=n), ["AAA"]], names=["date", "ticker"])
-    panel = pd.DataFrame({"y": 0.0, "rv_fwd": 1.0}, index=idx)
-    X = pd.DataFrame({"lrv1": 1.0, "lrv5": 2.0, "lrv22": 3.0, "lvix": 4.0, "er5_est": 1.0, "since_er": since}, index=idx)
-    x = diag.cal_design(panel, X)
-    assert x.shape == (n, 1 + 5 + 4)
-    assert (x[:, 0] == 1).all() and (x[:, 1:6] == [1, 2, 3, 4, 1]).all()
-    want = np.zeros((n, 4))
-    for i, b in enumerate([0, 0, 1, 1, 2, 2, 3, 3, -1, -1]):
-        if b >= 0:
-            want[i, b] = 1
-    assert (x[:, 6:] == want).all()
-
-
-def test_har_cal_recovers_an_exactly_linear_target(diag):
-    rng = np.random.default_rng(0)
-    dates = pd.date_range("2020-01-01", periods=80)
-    idx = pd.MultiIndex.from_product([dates, ["AAA", "BBB", "CCC"]], names=["date", "ticker"])
-    n = len(idx)
-    X = pd.DataFrame({"lrv1": rng.normal(size=n), "lrv5": rng.normal(size=n), "lrv22": rng.normal(size=n), "lvix": rng.normal(size=n), "er5_est": rng.integers(0, 2, n).astype(float), "since_er": rng.integers(0, 130, n)}, index=idx)
-    panel = pd.DataFrame({"y": 0.0, "rv_fwd": 0.0}, index=idx)
-    x = diag.cal_design(panel, X)
-    beta = rng.normal(size=x.shape[1]) * 0.3
-    y = x @ beta
-    panel["y"] = y
-    panel["rv_fwd"] = np.exp(y) - harness.EPS
-    train = np.asarray(idx.get_level_values("date") < dates[60])
-    f = diag.har_cal(panel, X, train, ~train)
-    np.testing.assert_allclose(f, np.exp(y[~train]), rtol=1e-8)
-
-
 def test_end_to_end_on_toy_universes(toy, diag, monkeypatch, capsys):
     fz, sc, root, state = toy
     ready(toy, TRIO)
@@ -153,7 +120,7 @@ def test_end_to_end_on_toy_universes(toy, diag, monkeypatch, capsys):
     fits = []
     cal = []
     orig_fit = candidate.fit_predict
-    orig_cal = diag.har_cal
+    orig_cal = harness.bl_har_cal
 
     def spy(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None):
         fits.append({"cols": list(X_tr.columns), "base": cfg["base"], "n_va": len(X_va), "tickers": set(base_va.index.get_level_values("ticker"))})
@@ -164,7 +131,7 @@ def test_end_to_end_on_toy_universes(toy, diag, monkeypatch, capsys):
         return orig_cal(panel, X, train, val)
 
     monkeypatch.setattr(candidate, "fit_predict", spy)
-    monkeypatch.setattr(diag, "har_cal", spy_cal)
+    monkeypatch.setattr(harness, "bl_har_cal", spy_cal)
     capsys.readouterr()
     diag.main()
     out = capsys.readouterr().out
