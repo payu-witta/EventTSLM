@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from surprise import textdata
-from surprise.textdata import COLS, available_at, copy_raw, dedupe_accessions, load_emb, partial_events, reinit, save_emb, text_table, universe_paths
+from surprise.textdata import COLS, available_at, cap_suffix, copy_raw, dedupe_accessions, embed_new, load_emb, partial_events, reinit, save_emb, text_table, universe_paths
 
 BODY = "Quarterly release with revenue and earnings for the period."
 INDEX = ('<table summary="Document Format Files"><tr><th>h</th></tr>'
@@ -179,3 +179,62 @@ def test_dedupe_prefers_universe_ticker_then_first():
     out, dropped = dedupe_accessions(ev, ["GOOGL", "AAA"])
     assert out["ticker"].tolist() == ["GOOGL", "FOX", "NWS", "AAA"]
     assert dropped == ["FOXA", "GOOG", "NWSA"]
+
+
+class Stub:
+    def encode(self, texts):
+        n = np.array([len(t) for t in texts])
+        x = np.stack([np.full(3, float(len(t))) for t in texts]).astype(np.float32)
+        return x, n, np.ones(len(texts), dtype=int)
+
+
+def toy_table(accs, texts):
+    return pd.DataFrame({"accession": accs, "sha": [hashlib.sha256(t.encode()).hexdigest() for t in texts]}), {hashlib.sha256(t.encode()).hexdigest(): t for t in texts}
+
+
+def test_cap_suffix_names_outputs():
+    assert cap_suffix(16000) == "_c16k"
+    assert cap_suffix(None) == ""
+
+
+def test_embed_new_truncates_to_max_chars(tmp_path):
+    ok, bodies = toy_table(["a1"], ["x" * 50])
+    embed_new(tmp_path / "e.npz", ok, bodies, Stub, 20)
+    z = load_emb(tmp_path / "e.npz")
+    assert z["ntok"].tolist() == [20]
+
+
+def test_embed_new_appends_only_missing(tmp_path):
+    path = tmp_path / "e.npz"
+    ok, bodies = toy_table(["a1", "a2"], ["x" * 5, "y" * 7])
+    embed_new(path, ok, bodies, Stub)
+    calls = []
+
+    def stub():
+        calls.append(1)
+        return Stub()
+
+    assert embed_new(path, ok, bodies, stub) is None
+    assert calls == []
+    ok, bodies = toy_table(["a3", "a1", "a2"], ["z" * 9, "x" * 5, "y" * 7])
+    n, c = embed_new(path, ok, bodies, stub)
+    z = load_emb(path)
+    assert n.tolist() == [9] and calls == [1]
+    assert z["accession"].tolist() == ["a1", "a2", "a3"]
+    assert z["ntok"].tolist() == [5, 7, 9]
+    assert z["x"][:, 0].tolist() == [5.0, 7.0, 9.0]
+
+
+def test_text_table_jobs_match_serial_with_fetch(tmp_path):
+    for r in ("r1", "r2"):
+        for acc, ex in (("a1", True), ("a2", False), ("a3", True)):
+            make_filing(tmp_path / r, acc, ex)
+
+    def fetch(url, path):
+        path.write_text(f"<p>{BODY} fetched</p>")
+        return True
+
+    ev = events(["a1", "a2", "a3"])
+    one, b1, n1 = text_table(ev, tmp_path / "r1", fetch, 20)
+    two, b2, n2 = text_table(ev, tmp_path / "r2", fetch, 20, 2)
+    assert two.equals(one) and b1 == b2 and n1 == n2 == 1

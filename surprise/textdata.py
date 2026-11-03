@@ -1,13 +1,14 @@
 import hashlib
 import re
 import shutil
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
+from itertools import repeat
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-import torch
 
 from pipeline.filings import documents, earnings_text
 
@@ -31,37 +32,45 @@ def info(h, label):
     return m.group(1).strip() if m else None
 
 
-def partial_events(raw, ciks):
+def scan_dir(d, tickers):
+    ix = d / "index.htm"
+    if not ix.exists():
+        return [], "no_index"
+    h = ix.read_bytes().decode("utf8", "replace")
+    acc, fd = info(h, "Accepted"), info(h, "Filing Date")
+    if acc is None or fd is None:
+        return [], "no_index"
+    prim = next(((k, href) for k, href in documents(h) if k in ("8-K", "8-K/A")), None)
+    if prim is None or not (d / Path(prim[1]).name).exists():
+        return [], "no_primary"
+    m = re.search(r"CIK=(\d+)&(?:amp;)?action=getcompany", h)
+    cik = int(m.group(1)) if m else int(d.name[:10])
+    if cik not in tickers:
+        return [], "unknown_cik"
+    box = re.search(r'Items</div>\s*<div class="info">(.*?)</div>', h, re.S)
+    items = ",".join(re.findall(r"Item\s+(\d\.\d\d)", box.group(1))) if box else ""
+    rows = [{"ticker": t, "accession": d.name, "cik": cik, "available_at": available_at(acc, fd), "filing_date": fd, "items": items,
+             "event_type": prim[0], "url": f"https://www.sec.gov{prim[1]}"} for t in tickers[cik]]
+    return rows, None
+
+
+def partial_events(raw, ciks, jobs=1):
     tickers = {}
     for t, cs in ciks.items():
         for c in cs:
             tickers.setdefault(c, []).append(t)
-    rows, skipped = [], {"no_index": 0, "no_primary": 0, "unknown_cik": 0}
+    skipped = {"no_index": 0, "no_primary": 0, "unknown_cik": 0}
     dirs = sorted(d for d in raw.iterdir() if d.is_dir() and not d.name.endswith(".part"))
-    for d in dirs:
-        ix = d / "index.htm"
-        if not ix.exists():
-            skipped["no_index"] += 1
-            continue
-        h = ix.read_bytes().decode("utf8", "replace")
-        acc, fd = info(h, "Accepted"), info(h, "Filing Date")
-        if acc is None or fd is None:
-            skipped["no_index"] += 1
-            continue
-        prim = next(((k, href) for k, href in documents(h) if k in ("8-K", "8-K/A")), None)
-        if prim is None or not (d / Path(prim[1]).name).exists():
-            skipped["no_primary"] += 1
-            continue
-        m = re.search(r"CIK=(\d+)&(?:amp;)?action=getcompany", h)
-        cik = int(m.group(1)) if m else int(d.name[:10])
-        if cik not in tickers:
-            skipped["unknown_cik"] += 1
-            continue
-        box = re.search(r'Items</div>\s*<div class="info">(.*?)</div>', h, re.S)
-        items = ",".join(re.findall(r"Item\s+(\d\.\d\d)", box.group(1))) if box else ""
-        for t in tickers[cik]:
-            rows.append({"ticker": t, "accession": d.name, "cik": cik, "available_at": available_at(acc, fd), "filing_date": fd, "items": items,
-                         "event_type": prim[0], "url": f"https://www.sec.gov{prim[1]}"})
+    if jobs > 1:
+        with ProcessPoolExecutor(jobs) as ex:
+            res = list(ex.map(scan_dir, dirs, repeat(tickers), chunksize=100))
+    else:
+        res = [scan_dir(d, tickers) for d in dirs]
+    rows = []
+    for r, why in res:
+        rows += r
+        if why:
+            skipped[why] += 1
     ev = pd.DataFrame(rows, columns=["ticker", "accession", "cik", "available_at", "filing_date", "items", "event_type", "url"])
     ev["available_at"] = pd.to_datetime(ev["available_at"], utc=True)
     ev = ev.sort_values(["ticker", "available_at"]).reset_index(drop=True)
@@ -114,13 +123,42 @@ def text_row(r, raw, fetch, min_chars):
     return row, res["text"], len(got)
 
 
-def text_table(ev, raw, fetch, min_chars):
-    rows, bodies, nfetched = [], {}, 0
+def probe_rows(ev, raw, min_chars):
+    asked = []
+
+    def nofetch(url, path):
+        asked.append(url)
+        return False
+
+    rows, bodies, redo = [], {}, []
+    for r in ev.itertuples():
+        k = len(asked)
+        row, text, _ = text_row(r, raw, nofetch, min_chars)
+        if len(asked) > k:
+            redo.append(r.accession)
+        else:
+            rows.append(row)
+            bodies[row["sha"]] = text
+    return rows, bodies, redo
+
+
+def text_table(ev, raw, fetch, min_chars, jobs=1):
+    rows, bodies, redo, nfetched = [], {}, [], 0
+    order = {a: i for i, a in enumerate(ev["accession"])}
+    if jobs > 1:
+        parts = [ev.iloc[i:i + 100] for i in range(0, len(ev), 100)]
+        with ProcessPoolExecutor(jobs) as ex:
+            for r, b, d in ex.map(probe_rows, parts, repeat(raw), repeat(min_chars)):
+                rows += r
+                bodies.update(b)
+                redo += d
+        ev = ev[ev["accession"].isin(redo)]
     for r in ev.itertuples():
         row, text, n = text_row(r, raw, fetch, min_chars)
         rows.append(row)
         bodies[row["sha"]] = text
         nfetched += n
+    rows.sort(key=lambda r: order[r["accession"]])
     df = pd.DataFrame(rows, columns=COLS)
     df["filing_date"] = pd.to_datetime(df["filing_date"]).astype("datetime64[ns]")
     df["available_ts"] = pd.DatetimeIndex(df["available_ts"]).as_unit("ns")
@@ -136,7 +174,37 @@ def load_emb(path):
     return {k: z[k] for k in ["accession", "x", "ntok", "nchunks"]}
 
 
+def cap_suffix(max_chars):
+    return f"_c{max_chars // 1000}k" if max_chars else ""
+
+
+def embed_new(path, ok, bodies, get_enc, max_chars=None, log=None, step=200):
+    prev = load_emb(path) if Path(path).exists() else None
+    todo = ok if prev is None else ok[~ok["accession"].isin(prev["accession"])].reset_index(drop=True)
+    if not len(todo):
+        return None
+    shas = list(dict.fromkeys(todo["sha"]))
+    idx = pd.Index(shas).get_indexer(todo["sha"])
+    enc = get_enc()
+    xs, ns, cs = [], [], []
+    for i in range(0, len(shas), step):
+        x, n, c = enc.encode([bodies[s][:max_chars] for s in shas[i:i + step]])
+        xs.append(x)
+        ns.append(n)
+        cs.append(c)
+        if log:
+            log(i + len(x), len(shas), int(c.sum()))
+    x, n, c = np.concatenate(xs), np.concatenate(ns), np.concatenate(cs)
+    new = [todo["accession"].to_numpy(), x[idx], n[idx], c[idx]]
+    if prev is not None:
+        new = [np.concatenate([prev[k], v]) for k, v in zip(["accession", "x", "ntok", "nchunks"], new)]
+    save_emb(path, *new)
+    return n, c
+
+
 def reinit(model, init, seed):
+    import torch
+
     # transformers 5 init skips tensors flagged as loaded
     for t in [*model.modules(), *model.parameters(), *model.buffers()]:
         t._is_hf_initialized = False
