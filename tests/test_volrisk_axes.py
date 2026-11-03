@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -686,3 +687,150 @@ def test_fresh_end_to_end(ax, stub, fits, reads, monkeypatch, capsys):
 def test_fresh_script_refuses_arguments(tmp_path):
     p = subprocess.run([sys.executable, str(SCRIPTS / "score_fresh.py"), "extra"], cwd=tmp_path, capture_output=True, text=True)
     assert p.returncode != 0 and "no arguments accepted" in p.stderr
+
+
+@pytest.fixture
+def fr(ax):
+    fz = load("freeze_fresh", "freeze_fresh.py")
+    fz.root = ax.root
+    return SimpleNamespace(fz=fz, root=ax.root, state=ax.state)
+
+
+def lay_fresh(fr, trials):
+    root = fr.root
+    setup_diag(root, {})
+    for n, c in trials.items():
+        put_cfg(root / "runs" / "volrisk" / "trials" / n / "config.json", c)
+    for f in fr.fz.OTHER + fr.fz.DATA + fr.fz.FRESH:
+        if not (root / f).exists():
+            (root / f).parent.mkdir(parents=True, exist_ok=True)
+            (root / f).write_text(f"dummy {f}\n")
+
+
+def fdir(root):
+    return root / "runs" / "volrisk" / "fresh_frozen"
+
+
+def freeze_toy(fr, trials=None, device="cpu"):
+    trials = trials or {"t_lgb": CFG, "t_tsfm": TSFM}
+    lay_fresh(fr, trials)
+    n = list(trials)
+    fr.fz.main(n[0], n[1:], device)
+    authorize(fr.root)
+    return n
+
+
+def test_freeze_fresh_writes_every_key_and_hash(fr, capsys):
+    root = fr.root
+    lay_fresh(fr, {"t_lgb": CFG, "t_tsfm": TSFM})
+    fr.fz.main("t_lgb", ["t_tsfm"], "cuda")
+    meta = json.loads(hashes(root).read_text())
+    assert list(meta) == ["horizon", "head", "trials", "device", "utc", "backbones", "files"]
+    assert meta["horizon"] == 5 and meta["head"] == HEAD and meta["trials"] == ["t_lgb", "t_tsfm"] and meta["device"] == "cuda"
+    assert meta["utc"].endswith("+00:00")
+    chronos = {"repo": tsfm.REPO, "revision": tsfm.REVISION, "package": version("chronos-forecasting")}
+    exaone = {"repo": tsfm.EXAONE_REPO, "revision": tsfm.EXAONE_REVISION, "package": version("exaone-forecast")}
+    assert meta["backbones"] == {"chronos2": chronos, "exaone": exaone}
+    want = ["runs/volrisk/fresh_frozen/config_t_lgb.json", "runs/volrisk/fresh_frozen/config_t_tsfm.json", "runs/volrisk/frozen/config_u009.json", "runs/volrisk/frozen/config_u030.json"] + VFILES
+    want += ["pipeline/data.py", "scripts/run_vol.py", "scripts/cache_tsfm.py", "scripts/report_calm.py", "scripts/score_fresh.py", "scripts/freeze_fresh.py"]
+    want += ["data/prices/raw.parquet", "data/prices/closes.parquet", "data/prices/manifest.json", "data/prices/external/vix.parquet", "data/prices/external/gspc.parquet", "data/prices/external/manifest.json"]
+    want += ["data/events/events.parquet", "data/events/manifest.json", "configs/fresh_universe.txt"]
+    want += ["data/prices/fresh/raw.parquet", "data/prices/fresh/closes.parquet", "data/prices/fresh/manifest.json", "data/events/fresh_events.parquet", "data/events/fresh_manifest.json"]
+    assert list(meta["files"]) == want
+    assert not any("holdout" in f for f in meta["files"])
+    for f, h in meta["files"].items():
+        assert h == hashlib.sha256((root / f).read_bytes()).hexdigest()
+    for n in ("t_lgb", "t_tsfm"):
+        assert (fdir(root) / f"config_{n}.json").read_bytes() == (root / "runs" / "volrisk" / "trials" / n / "config.json").read_bytes()
+    out = capsys.readouterr().out.splitlines()
+    assert out == ["froze t_lgb, t_tsfm", f"head={HEAD}", f"hashes_sha256={hashlib.sha256(hashes(root).read_bytes()).hexdigest()}"]
+
+
+def test_freeze_fresh_without_secondaries(fr):
+    lay_fresh(fr, {"t_lgb": CFG})
+    fr.fz.main("t_lgb", [], "cpu")
+    meta = json.loads(hashes(fr.root).read_text())
+    assert meta["trials"] == ["t_lgb"] and meta["device"] == "cpu"
+
+
+def test_freeze_fresh_refuses_existing_folder(fr):
+    lay_fresh(fr, {"t_lgb": CFG})
+    fdir(fr.root).mkdir(parents=True)
+    assert exits(fr.fz.main, "t_lgb", [], "cpu") == "fresh_frozen already exists"
+    assert list(fdir(fr.root).iterdir()) == []
+
+
+def test_freeze_fresh_refuses_duplicate_names(fr):
+    lay_fresh(fr, {"t_lgb": CFG})
+    assert exits(fr.fz.main, "t_lgb", ["t_lgb"], "cpu") == "duplicate trial names"
+    assert not fdir(fr.root).exists()
+
+
+@pytest.mark.parametrize("trial,secs", [("u009", []), ("u030", []), ("t_lgb", ["u030"])])
+def test_freeze_fresh_refuses_comparator_names(fr, trial, secs):
+    lay_fresh(fr, {"t_lgb": CFG})
+    assert exits(fr.fz.main, trial, secs, "cpu") == "comparator names cannot be trials"
+    assert not fdir(fr.root).exists()
+
+
+def test_freeze_fresh_refuses_dirty_tree(fr):
+    lay_fresh(fr, {"t_lgb": CFG})
+    fr.state["dirty"] = " M volrisk/candidate.py"
+    assert exits(fr.fz.main, "t_lgb", [], "cpu") == "dirty tree"
+    assert not fdir(fr.root).exists()
+
+
+@pytest.mark.parametrize("victim", ["runs/volrisk/trials/t_tsfm/config.json", "runs/volrisk/frozen/config_u030.json", "scripts/score_fresh.py", "data/prices/fresh/manifest.json", "data/events/fresh_manifest.json", "configs/fresh_universe.txt"])
+def test_freeze_fresh_refuses_a_missing_input(fr, victim):
+    lay_fresh(fr, {"t_lgb": CFG, "t_tsfm": TSFM})
+    (fr.root / victim).unlink()
+    msg = exits(fr.fz.main, "t_lgb", ["t_tsfm"], "cpu")
+    assert msg.startswith("missing inputs") and victim in msg
+    assert not fdir(fr.root).exists()
+
+
+@pytest.mark.parametrize("where", ["primary", "secondary"])
+@pytest.mark.parametrize("over", [{"model": "gru"}, {"model": "har_vix"}, {"model": "resid_lgb"}, {"extras.ticker_id": True}])
+def test_freeze_fresh_refuses_unsupported_configs(fr, where, over):
+    bad = candidate.merge(CFG, over)
+    cfgs = {"t_x": bad, "t_lgb": CFG} if where == "primary" else {"t_lgb": CFG, "t_x": bad}
+    lay_fresh(fr, cfgs)
+    n = list(cfgs)
+    assert exits(fr.fz.main, n[0], n[1:], "cpu") == "t_x uses ticker identity or an unsupported model"
+    assert not fdir(fr.root).exists()
+
+
+def test_fresh_scorer_accepts_a_toy_freeze_up_to_the_preflight(fr, ax, monkeypatch, capsys):
+    freeze_toy(fr, device="cuda")
+    gpulock.LOCK.write_text("Someone\n")
+    no_load(monkeypatch)
+    capsys.readouterr()
+    assert exits(ax.sf.main) == "gpu lock held"
+    assert "pre-flight prices: bad cells 0 (50 tickers) 0 (fresh)" in capsys.readouterr().out
+    assert not conf_dir(fr.root).exists()
+
+
+@pytest.mark.parametrize("case,msg", [("lock", "fresh confirmation already read"), ("results", "fresh confirmation already read"), ("file", "hash mismatch: data/prices/fresh/closes.parquet"), ("head", "head mismatch"), ("dirty", "dirty tree"), ("noauth", "not authorized"), ("pin", "authorization does not pin the freeze")])
+def test_fresh_scorer_refuses_a_toy_freeze_that_was_altered(fr, ax, monkeypatch, case, msg):
+    root = fr.root
+    freeze_toy(fr)
+    conf = conf_dir(root)
+    if case in ("lock", "results"):
+        conf.mkdir(parents=True)
+        (conf / ("lock" if case == "lock" else "results.json")).write_text("x\n")
+    if case == "file":
+        (root / "data" / "prices" / "fresh" / "closes.parquet").write_text("edited\n")
+    if case == "head":
+        meta = json.loads(hashes(root).read_text())
+        hashes(root).write_text(json.dumps(meta | {"head": "b" * 40}, indent=2) + "\n")
+    if case == "dirty":
+        fr.state["dirty"] = " M volrisk/candidate.py"
+    if case == "noauth":
+        (root / "DONOTCOMMIT" / "fresh_authorized.txt").unlink()
+    if case == "pin":
+        authorize(root, f"The Lead authorizes the single fresh read.\nhead={HEAD}\nhashes_sha256={'0' * 64}\n")
+    before = sorted(p.name for p in conf.iterdir()) if conf.exists() else None
+    no_load(monkeypatch)
+    assert exits(ax.sf.main) == msg
+    assert (sorted(p.name for p in conf.iterdir()) if conf.exists() else None) == before
+    assert not (root / "DONOTCOMMIT" / "fresh_reads.log").exists() and "VOLRISK_FRESH_CONFIRMATION" not in os.environ
