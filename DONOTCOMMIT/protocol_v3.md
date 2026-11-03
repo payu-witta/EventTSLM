@@ -43,3 +43,5 @@ A dry run on development quarters only is allowed through a separate driver that
 ## Registration block
 
 Appended after the registration commit: commit hash and sha256 of protocol_v3.md and freeze_contract.md, then the frozen head and the sha256 of hashes.json after the freeze commit.
+
+Registration commit 606c965 (2026-11-03 05:10 local): protocol_v3.md 3099422233b1b39641be294ab7950d4e92a6cc72257e35756e516c56279e3013, freeze_contract.md 6268eec3abc38cc228ee504f4c58f5599a1592ccd35724dc852fe7956f4e412d at that commit. The frozen head and the sha256 of runs/surprise/locked_frozen/hashes.json are appended after the freeze commit, which hashes the final version of this file.
