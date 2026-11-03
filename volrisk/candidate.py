@@ -1,5 +1,6 @@
 import copy
 import os
+import re
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ CONFIG = {
     "ridge_alphas": [0.1, 1.0, 10.0, 100.0],
     "mlp": {"hidden": 64, "epochs": 200, "lr": 1e-3, "batch": 4096, "patience": 20},
     "gru": {"hidden": 64, "window": 66, "epochs": 60, "lr": 1e-3, "batch": 1024, "patience": 8, "static": []},
+    "tsfm": {"cache": "chronos2_lpk1_c512", "agg": "mean"},
     "avg_with": [],
     "base": None,
     "base_feature": False,
@@ -424,6 +426,29 @@ def fit_gru(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed):
     return c * np.exp(pv), c * np.exp(pt), info
 
 
+def tsfm_raw(S, agg):
+    cols = [(float(m[1]), int(m[2]), c) for c in S.columns if (m := re.fullmatch(r"q([0-9.]+)_h([0-9]+)", c))]
+    total = 0.0
+    for h in range(1, 6):
+        names = [c for q, k, c in cols if k == h and (agg == "mean" or q == 0.5)]
+        if not names:
+            raise ValueError(f"tsfm has no columns for step {h}")
+        total = total + np.exp(S[names].to_numpy(float)).mean(axis=1)
+    if not np.isfinite(total).all():
+        raise ValueError(f"{int((~np.isfinite(total)).sum())} non-finite tsfm forecasts")
+    return np.maximum(total / harness.H, harness.EPS)
+
+
+def fit_tsfm(S_tr, y, rv, fit, tail, S_va, cfg):
+    agg = cfg["tsfm"]["agg"]
+    if agg not in ("mean", "median"):
+        raise ValueError(f"unknown tsfm agg {agg}")
+    raw_tr = tsfm_raw(S_tr, agg)
+    raw_va = tsfm_raw(S_va, agg)
+    c = harness.calibrate(rv[fit], raw_tr[fit])
+    return c * raw_va, c * raw_tr[tail], {"c": float(c), "agg": agg, "cache": cfg["tsfm"]["cache"]}
+
+
 def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base_tr=None, S_tr=None, S_va=None):
     fit, tail = harness.inner_split(dates_tr, pd.DatetimeIndex(dates_tr).unique().sort_values())
     y = np.asarray(y_tr, dtype=float)
@@ -455,6 +480,10 @@ def fit_predict(X_tr, y_tr, rv_tr, dates_tr, X_va, cfg, seed, base_va=None, base
         if S_tr is None or S_va is None:
             raise ValueError("gru needs S_tr and S_va")
         f, ft, info = fit_gru(S_tr, X_tr, y, rv, fit, tail, S_va, X_va, cfg, seed)
+    elif model == "tsfm":
+        if S_tr is None or S_va is None:
+            raise ValueError("tsfm needs S_tr and S_va")
+        f, ft, info = fit_tsfm(S_tr, y, rv, fit, tail, S_va, cfg)
     else:
         raise ValueError(f"unknown model {model}")
     if cfg["base"]:

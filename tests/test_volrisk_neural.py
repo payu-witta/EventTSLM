@@ -421,3 +421,183 @@ def test_child_builds_sequences_only_for_gru(rv, tmp_path, monkeypatch, toy, fea
         np.testing.assert_array_equal(seen["kw"]["S_va"], candidate.sequences(wide, ext, panel, WINDOW)[panel.index.get_level_values("date").year == 2020])
     else:
         assert set(seen["kw"]) == {"base_va", "base_tr"}
+
+
+LEVELS = [0.1, 0.5, 0.9]
+TSFM = {"model": "tsfm"}
+
+
+def qframe(lv, index=None, order=None):
+    cols = {f"q{q}_h{h + 1}": np.log(np.array([r[i] for r in lv]) * (h + 1.0)) for i, q in enumerate(LEVELS) for h in range(5)}
+    df = pd.DataFrame(cols, index=index)
+    return df[order] if order else df
+
+
+def tsfm_hand(agg, rv_vals=(9.0, 18.0, 5.0, 7.0)):
+    cfg = candidate.merge(candidate.CONFIG, {"tsfm.agg": agg})
+    s_tr = qframe([(1, 2, 6), (1, 3, 5), (2, 4, 6), (1, 1, 4)])
+    s_va = qframe([(3, 3, 3), (1, 2, 9)])
+    fit = np.array([True, True, False, False])
+    tail = np.array([False, False, True, False])
+    return candidate.fit_tsfm(s_tr, np.zeros(4), np.array(rv_vals), fit, tail, s_va, cfg)
+
+
+def test_tsfm_mean_by_hand():
+    f, ft, info = tsfm_hand("mean")
+    assert f == pytest.approx([13.5, 18.0], rel=1e-5)
+    assert ft == pytest.approx([18.0], rel=1e-5)
+    assert info == {"c": pytest.approx(1.5, rel=1e-5), "agg": "mean", "cache": "chronos2_lpk1_c512"}
+
+
+def test_tsfm_median_by_hand():
+    f, ft, info = tsfm_hand("median")
+    assert f == pytest.approx([15.75, 10.5], rel=1e-5)
+    assert ft == pytest.approx([21.0], rel=1e-5)
+    assert info["c"] == pytest.approx(1.75, rel=1e-5) and info["agg"] == "median"
+
+
+def test_tsfm_c_uses_fit_rows_only():
+    a = tsfm_hand("mean")
+    b = tsfm_hand("mean", (9.0, 18.0, 500.0, 0.001))
+    assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]) and a[2] == b[2]
+
+
+def test_tsfm_reads_levels_and_steps_by_name():
+    cfg = candidate.merge(candidate.CONFIG, {"tsfm.agg": "median"})
+    lv = [(1, 2, 6), (1, 3, 5)]
+    order = [f"q{q}_h{h}" for h in [5, 3, 1, 4, 2] for q in [0.9, 0.5, 0.1]]
+    a = qframe(lv)
+    b = qframe(lv, order=order)
+    fit = np.array([True, True])
+    r = np.array([9.0, 18.0])
+    assert np.array_equal(candidate.fit_tsfm(a, r, r, fit, fit, a, cfg)[0], candidate.fit_tsfm(b, r, r, fit, fit, b, cfg)[0])
+
+
+def test_tsfm_floors_the_raw_forecast():
+    cfg = candidate.merge(candidate.CONFIG, {})
+    s = pd.DataFrame(-60.0, index=range(2), columns=qframe([(1, 1, 1)]).columns)
+    fit = np.array([True, True])
+    f, ft, info = candidate.fit_tsfm(s, np.zeros(2), np.array([1e-3, 1e-3]), fit, fit, s, cfg)
+    assert info["c"] == pytest.approx((1e-3 + harness.EPS) / harness.EPS)
+    assert f == pytest.approx([1e-3 + harness.EPS] * 2)
+
+
+def test_tsfm_unknown_agg_raises():
+    with pytest.raises(ValueError, match="unknown tsfm agg max"):
+        tsfm_hand("max")
+
+
+@pytest.mark.parametrize("which", ["train", "val"])
+def test_tsfm_non_finite_raises_with_the_count(which):
+    cfg = candidate.merge(candidate.CONFIG, {})
+    s_tr = qframe([(1, 2, 6)] * 4)
+    s_va = qframe([(1, 2, 6)] * 3)
+    bad = s_tr if which == "train" else s_va
+    bad.loc[[0, 2], "q0.1_h3"] = np.nan
+    fit = np.array([True, True, False, False])
+    with pytest.raises(ValueError, match="2 non-finite"):
+        candidate.fit_tsfm(s_tr, np.zeros(4), np.ones(4), fit, ~fit, s_va, cfg)
+
+
+def tsfm_run(toy, feats, over=None, seed=0):
+    wide, ext, panel = toy
+    cfg = candidate.merge(CHEAP, TSFM | (over or {}))
+    X_tr, y, r, dates, X_va, tr, va = build(feats, panel, wide["aclose"].index, cfg)
+    rng = np.random.default_rng(3)
+    lv = rng.uniform(1e-4, 1e-3, (len(panel), 3)) * np.array([0.5, 1.0, 2.0])
+    S = qframe(list(lv), index=panel.index)
+    base_tr = pd.DataFrame({"garch": np.full(tr.sum(), 4e-4)})
+    base_va = pd.DataFrame({"garch": np.full(va.sum(), 4e-4)})
+    return candidate.fit_predict(X_tr, y, r, dates, X_va, cfg, seed, base_va=base_va, base_tr=base_tr, S_tr=S[tr], S_va=S[va]), (X_tr, y, r, dates, S[tr], S[va], cfg)
+
+
+def test_fit_predict_dispatches_tsfm(toy, feats):
+    (f, info), (X_tr, y, r, dates, s_tr, s_va, cfg) = tsfm_run(toy, feats)
+    fit, tail = harness.inner_split(dates, pd.DatetimeIndex(dates).unique().sort_values())
+    g, gt, ginfo = candidate.fit_tsfm(s_tr, y, r, fit, tail, s_va, cfg)
+    assert np.array_equal(f, g) and info == ginfo
+    assert f.shape == (len(s_va),) and np.isfinite(f).all() and (f > 0).all()
+
+
+def test_tsfm_needs_both_frames(toy, feats):
+    wide, ext, panel = toy
+    cfg = candidate.merge(CHEAP, TSFM)
+    X_tr, y, r, dates, X_va, tr, va = build(feats, panel, wide["aclose"].index, cfg)
+    S = qframe([(1, 2, 6)] * len(panel), index=panel.index)
+    for kw in [{}, {"S_tr": S[tr]}, {"S_va": S[va]}]:
+        with pytest.raises(ValueError, match="tsfm needs S_tr and S_va"):
+            candidate.fit_predict(X_tr, y, r, dates, X_va, cfg, 0, **kw)
+
+
+def test_tsfm_with_base_still_raises(toy, feats):
+    with pytest.raises(ValueError, match="base needs model lgb and loss gamma"):
+        tsfm_run(toy, feats, {"base": "garch"})
+
+
+def test_tsfm_keeps_avg_with_and_blend_with(toy, feats):
+    (f, _), _ = tsfm_run(toy, feats)
+    (g, _), _ = tsfm_run(toy, feats, {"avg_with": ["garch"]})
+    assert g == pytest.approx((f + 4e-4) / 2)
+    (h, hinfo), _ = tsfm_run(toy, feats, {"blend_with": "garch", "blend_grid": [1.0]})
+    assert h == pytest.approx(f, rel=1e-12) and hinfo["w"] == 1.0 and hinfo["agg"] == "mean"
+    (k, kinfo), _ = tsfm_run(toy, feats, {"avg_with": ["garch"], "blend_with": "garch", "blend_grid": [1.0]})
+    assert k == pytest.approx(g, rel=1e-12) and kinfo["w"] == 1.0
+
+
+def child_tsfm(rv, tmp_path, monkeypatch, toy, feats, drop=0, write=True):
+    wide, ext, panel = toy
+    cfg = candidate.merge(candidate.CONFIG, {"model": "tsfm", "tsfm.cache": "toycache"})
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    (tmp_path / "trials" / "c1").mkdir(parents=True)
+    (tmp_path / "tsfm").mkdir()
+    rng = np.random.default_rng(5)
+    lv = rng.uniform(1e-4, 1e-3, (len(panel), 3)) * np.array([0.5, 1.0, 2.0])
+    S = qframe(list(lv), index=panel.index).astype("float32")
+    if write:
+        S.iloc[::-1].iloc[drop:].to_parquet(tmp_path / "tsfm" / "toycache.parquet")
+        (tmp_path / "tsfm" / "toycache.json").write_text(json.dumps({"sha256": "ab" * 32}))
+    seen = {}
+
+    def fit(X_tr, y, r, d, X_va, c, seed, **kw):
+        seen["kw"] = kw
+        return np.full(len(X_va), 1e-3), {"epochs": 1}
+
+    def bases(year, p, tr, va, c):
+        return None, pd.DataFrame({"har_pooled": np.full(va.sum(), 1e-3), "garch": np.full(va.sum(), 1.2e-3)}, index=p.index[va])
+
+    real = harness.folds
+    monkeypatch.setattr(harness, "folds", lambda p: real(p, [2020]))
+    monkeypatch.setattr(rv, "load", lambda: (wide, panel, ext))
+    monkeypatch.setattr(rv, "load_bases", bases)
+    monkeypatch.setattr(candidate, "features", lambda *a, **k: feats)
+    monkeypatch.setattr(candidate, "fit_predict", fit)
+
+    def run():
+        rv.cmd_child(SimpleNamespace(config=str(tmp_path / "config.json"), name="c1", folds=[2020], seed=0))
+
+    return run, seen, S, panel
+
+
+def test_child_passes_the_reindexed_tsfm_cache(rv, tmp_path, monkeypatch, toy, feats):
+    run, seen, S, panel = child_tsfm(rv, tmp_path, monkeypatch, toy, feats)
+    run()
+    assert set(seen["kw"]) == {"base_va", "base_tr", "S_tr", "S_va"}
+    (year, tr, va), = harness.folds(panel)
+    pd.testing.assert_frame_equal(seen["kw"]["S_tr"], S[tr])
+    pd.testing.assert_frame_equal(seen["kw"]["S_va"], S[va])
+    info = json.loads((tmp_path / "trials" / "c1" / "metrics.json").read_text())["info"]
+    assert info["2020"] == {"epochs": 1, "cache_sha": "ab" * 6}
+    assert "2020:epochs=1/cache_sha=" + "ab" * 6 == rv.info_note(info)
+
+
+def test_child_tsfm_missing_rows_raise_with_the_count(rv, tmp_path, monkeypatch, toy, feats):
+    run, seen, S, panel = child_tsfm(rv, tmp_path, monkeypatch, toy, feats, drop=3)
+    with pytest.raises(ValueError, match="3 panel rows missing"):
+        run()
+    assert not seen
+
+
+def test_child_tsfm_missing_file_raises(rv, tmp_path, monkeypatch, toy, feats):
+    run, seen, S, panel = child_tsfm(rv, tmp_path, monkeypatch, toy, feats, write=False)
+    with pytest.raises(FileNotFoundError, match="toycache.parquet"):
+        run()

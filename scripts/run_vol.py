@@ -201,6 +201,15 @@ def cmd_child(args):
     rv = panel["rv_fwd"].to_numpy()
     dates = panel.index.get_level_values("date")
     S = candidate.sequences(wide, ext, panel, cfg["gru"]["window"]) if cfg["model"] == "gru" else None
+    if cfg["model"] == "tsfm":
+        path = runs / "tsfm" / f"{cfg['tsfm']['cache']}.parquet"
+        if not path.exists():
+            raise FileNotFoundError(f"missing {path}")
+        S = pd.read_parquet(path).reindex(panel.index)
+        miss = int(S.isna().all(axis=1).sum())
+        if miss:
+            raise ValueError(f"{miss} panel rows missing from {path.name}")
+        sha = json.loads(path.with_suffix(".json").read_text())["sha256"][:12]
     out = runs / f"trials{harness.HSUF}" / args.name
     frames = {}
     info = {}
@@ -208,6 +217,8 @@ def cmd_child(args):
         base_tr, base_va = load_bases(year, panel, tr, va, cfg)
         seq = {} if S is None else {"S_tr": S[tr], "S_va": S[va]}
         f, info[str(year)] = candidate.fit_predict(X[tr], y[tr], rv[tr], dates[tr], X[va], cfg, args.seed, base_va=base_va, base_tr=base_tr, **seq)
+        if cfg["model"] == "tsfm":
+            info[str(year)]["cache_sha"] = sha
         df = pd.DataFrame({"rv_fwd": rv[va], "cand": f}, index=panel.index[va])
         df.to_parquet(out / f"forecasts_{year}.parquet")
         df[["har_pooled", "garch"]] = base_va[["har_pooled", "garch"]].to_numpy()
