@@ -41,8 +41,11 @@ def append_row(path, row):
         f.write(head + "\t".join(cell(row.get(c)) for c in COLS) + "\n")
 
 
-def config_hash(model, cfg, universe, origin, mode):
-    return hashlib.sha256(dumps({"model": model, "cfg": cfg, "universe": universe, "origin": origin, "eval": mode}).encode()).hexdigest()[:16]
+def config_hash(model, cfg, universe, origin, mode, text=None):
+    d = {"model": model, "cfg": cfg, "universe": universe, "origin": origin, "eval": mode}
+    if text:
+        d["text"] = text
+    return hashlib.sha256(dumps(d).encode()).hexdigest()[:16]
 
 
 def file_hash(path):
@@ -70,15 +73,17 @@ def load_cfg(arg):
     return json.loads(arg)
 
 
-def fit_predict(fit, blocks, meta, jobs, seed):
+def fit_predict(fit, blocks, meta, jobs, seed, text=None):
     import pandas as pd
     from surprise.harness import clip_pred
     y = blocks["y_sue"]
     parts = []
     for tr, targets in jobs:
-        pred = fit(blocks["ar"][tr], blocks["fin"][tr], meta.iloc[tr], y[tr], seed)
+        tx = text(targets) if callable(text) else text
+        sl = (lambda i: {"text": {k: v[i] for k, v in tx.items()}}) if tx else (lambda i: {})
+        pred = fit(blocks["ar"][tr], blocks["fin"][tr], meta.iloc[tr], y[tr], seed, **sl(tr))
         for name, idx in targets:
-            p = clip_pred(pred(blocks["ar"][idx], blocks["fin"][idx], meta.iloc[idx]))
+            p = clip_pred(pred(blocks["ar"][idx], blocks["fin"][idx], meta.iloc[idx], **sl(idx)))
             parts.append(pd.DataFrame({"id": idx, "y": y[idx], "pred": p, "split": name}))
     df = pd.concat(parts, ignore_index=True)
     df["year"] = meta["year"].to_numpy()[df["id"].to_numpy()]
@@ -90,6 +95,25 @@ def make_jobs(h, meta, mode):
         sp = h.paper_split(meta)
         return [(sp["train"], [("val", sp["val"]), ("test", sp["test"])])]
     return [(tr, [(f"fold{year}", va)]) for tr, va, year in h.chrono_folds(meta)]
+
+
+def complete_jobs(jobs, comp):
+    out, counts = [], []
+    for tr, targets in jobs:
+        keep = [(name, idx[comp[idx]]) for name, idx in targets]
+        keep = [(name, idx) for name, idx in keep if len(idx)]
+        t2 = tr[comp[tr]]
+        counts.append({"train": [len(tr), len(t2)], "targets": {name: [len(idx), int(comp[idx].sum())] for name, idx in targets}})
+        if len(t2) and keep:
+            out.append((t2, keep))
+    if not out:
+        raise SystemExit("no rows with all 8 text slots")
+    return out, counts
+
+
+def coverage(mask):
+    k = mask.sum(1)
+    return {"n": len(k), "full": float((k == mask.shape[1]).mean()), "partial": float(((k > 0) & (k < mask.shape[1])).mean()), "none": float((k == 0).mean())}
 
 
 def loss(df, kind="mse"):
@@ -130,14 +154,36 @@ def summarize(h, meta, df, refs, mode):
 
 def run(a):
     from surprise import harness as h
-    from surprise.candidate import DEFAULTS, MODELS
+    from surprise.candidate import DEFAULTS, MODELS, TEXT_MODELS
     out = root / "runs" / "surprise" / a.universe / a.origin
     if not (out / "examples.npz").exists():
         blocks, meta = h.build_examples(h.load_tables(a.universe), a.origin)
         h.save_examples(blocks, meta, out)
     blocks, meta = h.load_examples(out)
     user = load_cfg(a.config)
-    if a.model in MODELS:
+    for k, v in (("text_dim", a.text_dim), ("text_proj", a.text_proj), ("fusion", a.fusion)):
+        if v is not None:
+            user[k] = v
+    text, tinfo, tpaths, tmask = None, None, [], None
+    if a.text != "none":
+        if a.text_mode == "shifted" and not a.leak_ok:
+            raise SystemExit("--text-mode shifted needs --leak-ok")
+        if a.text.startswith("sft_"):
+            from surprise.sft import year_blocks
+            text, tmask, tpaths = year_blocks(out, meta, a.universe, a.text[4:], a.text_mode, make_jobs(h, meta, a.eval), a.eval)
+        else:
+            from surprise.text import cached_block
+            tpaths = [out / f"text_{a.text}_{a.text_mode}.npz"]
+            x, mask, tmeta = cached_block(tpaths[0], meta, a.universe, a.text, a.text_mode, a.leak_ok)
+            text = {"x": x, "mask": mask, "meta_block": tmeta.attrs["meta_block"]}
+            tmask = mask
+        tinfo = {"encoder": a.text, "mode": a.text_mode, "complete_only": a.complete_only, "leak_ok": a.leak_ok}
+    elif a.complete_only:
+        raise SystemExit("--complete-only needs --text")
+    if a.model in TEXT_MODELS:
+        cfg = {**DEFAULTS[a.model], **user, "device": a.device}
+        fit = lambda ar, fin, m, y, seed, text=None: MODELS[a.model](ar, fin, m, y, cfg, seed, text)
+    elif a.model in MODELS:
         cfg = {**DEFAULTS[a.model], **user, "device": a.device}
         fit = lambda ar, fin, m, y, seed: MODELS[a.model](ar, fin, m, y, cfg, seed)
     elif a.model in h.BASELINES:
@@ -148,14 +194,23 @@ def run(a):
     tdir = root / "runs" / "surprise" / "trials" / a.trial
     tdir.mkdir(parents=True, exist_ok=False)
     jobs = make_jobs(h, meta, a.eval)
-    df = fit_predict(fit, blocks, meta, jobs, a.seed)
+    if a.complete_only:
+        jobs, counts = complete_jobs(jobs, tmask.all(1))
+    df = fit_predict(fit, blocks, meta, jobs, a.seed, text if a.model in TEXT_MODELS else None)
     refs = {k: fit_predict(h.BASELINES[k], blocks, meta, jobs, a.seed) for k in REFS}
     res = summarize(h, meta, df, refs, a.eval)
+    if text is not None:
+        res["text_coverage"] = {"examples": coverage(tmask), "scored": coverage(tmask[df["id"].unique()])}
+    if a.complete_only:
+        res["complete_only"] = counts
     df.to_parquet(tdir / "predictions.parquet")
     (tdir / "metrics.json").write_text(dumps({"model": a.model, "eval": a.eval, **res}), encoding="utf-8")
     info = {"trial": a.trial, "model": a.model, "cfg": cfg, "universe": a.universe, "origin": a.origin, "eval": a.eval, "seed": a.seed, "hypothesis": a.hypothesis, "note": a.note}
+    if tinfo:
+        info["text"] = tinfo
     (tdir / "config.json").write_text(dumps(info), encoding="utf-8")
-    return {"config_hash": config_hash(a.model, cfg, a.universe, a.origin, a.eval), "data_hash": file_hash(out / "examples.npz"), "per_fold": res["per_fold"], "pooled": res["pooled"], "interval": res["interval"]}
+    data_hash = file_hash(out / "examples.npz") + "".join(":" + file_hash(p) for p in tpaths)
+    return {"config_hash": config_hash(a.model, cfg, a.universe, a.origin, a.eval, tinfo), "data_hash": data_hash, "per_fold": res["per_fold"], "pooled": res["pooled"], "interval": res["interval"]}
 
 
 def parser():
@@ -171,11 +226,20 @@ def parser():
     ap.add_argument("--note", default="")
     ap.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     ap.add_argument("--limit", type=int, default=600)
+    ap.add_argument("--text", default="none")
+    ap.add_argument("--text-mode", default="actual", choices=["actual", "previous", "donor", "shifted", "one"])
+    ap.add_argument("--leak-ok", action="store_true")
+    ap.add_argument("--text-dim", type=int)
+    ap.add_argument("--text-proj", type=int)
+    ap.add_argument("--fusion", choices=["concat", "attn"])
+    ap.add_argument("--complete-only", action="store_true")
     return ap
 
 
 def main():
     a = parser().parse_args()
+    if a.leak_ok:
+        a.note = (a.note + " leak_ok").strip()
     os.environ["OMP_NUM_THREADS"] = "8"
     if a.device != "cuda":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""

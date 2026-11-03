@@ -55,7 +55,7 @@ def test_extreme_feature_at_predict_is_winsorized(name):
     np.testing.assert_allclose(p1[1:], p0[1:], atol=1e-5)
 
 
-@pytest.mark.parametrize("name", list(MODELS))
+@pytest.mark.parametrize("name", ["mlp", "tsmixer", "tsmixer_text"])
 def test_deterministic_given_seed(name):
     assert np.array_equal(run(name, seed=3)[1], run(name, seed=3)[1])
     assert not np.array_equal(run(name, seed=3)[1], run(name, seed=4)[1])
@@ -71,7 +71,7 @@ def test_override_changes_param_count():
 
 
 def test_defaults_cover_models():
-    assert set(DEFAULTS) == set(MODELS) == {"mlp", "tsmixer"}
+    assert set(DEFAULTS) == set(MODELS) == {"mlp", "tsmixer", "ridge_text", "meta_only", "tsmixer_text"}
 
 
 def test_ledger_row_writer(tmp_path):
