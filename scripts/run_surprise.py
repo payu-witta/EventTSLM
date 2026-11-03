@@ -208,7 +208,7 @@ def main():
         traceback.print_exc()
         close("crash", f"{type(e).__name__}: {e}")
         sys.exit(1)
-    close("ok")
+    close("diagnostic")
 
 
 if __name__ == "__main__":
