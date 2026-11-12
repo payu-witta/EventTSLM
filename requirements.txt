@@ -4,6 +4,9 @@ numpy==2.5.4
 pandas==3.0.6
 pyarrow==26.0.0
 scipy==1.18.1
+scikit-learn==1.9.1
+lightgbm==4.7.0
+statsmodels==0.15.0
 pyyaml==6.0.3
 exchange-calendars==4.13.2
 yfinance==1.7.0
@@ -11,6 +14,8 @@ requests==2.34.2
 beautifulsoup4==4.15.0
 lxml==6.1.3
 sentence-transformers==6.1.0
+chronos-forecasting==2.3.2
+arch==8.0.0
 exaone-forecast[finance] @ git+https://github.com/LGAI-Research/EXAONE-Forecast@5e6e5224f2a0205f146bc772082d7fa4f59bd7c5
 timestral @ git+https://github.com/mistralai/timestral.git@a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff
 pytest==9.1.1
