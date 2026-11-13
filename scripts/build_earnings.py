@@ -17,6 +17,7 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 from encoders import ENCODERS
 from encoders.transforms import pool
+from pipeline.boilerplate import fit_shared, strip
 from pipeline.data import load_closes
 from pipeline.earnings import aggregate, assign_splits, check_label_gaps, donor_candidates, draw_donors, is_earnings, metadata, price_windows, sha, utc
 from pipeline.events import check_causal, load_events
@@ -100,6 +101,25 @@ for r in f.itertuples():
 fl = pd.DataFrame(rows)
 fl["origin"] = pd.DatetimeIndex(fl["origin"]).as_unit("ns")
 print(f"sources: {fl.source.value_counts().to_dict()}, exhibit kinds: {fl.exhibit_kind.value_counts(dropna=False).to_dict()}, fetched {int(fl.fetched.sum())}")
+
+bp, bp_audit = cfg.get("boilerplate"), None
+if bp:
+    # cleaned text gets its own sha, so a raw embedding can never be reused for it
+    live = fl.index[fl.source != "missing"]
+    rel = [(fl.at[i, "ticker"], fl.at[i, "origin"], texts[fl.at[i, "sha"]]) for i in live]
+    # the shared rule only learns from the train period
+    train_end = pd.Timestamp(cfg["splits"]["train"][1], tz=fl["origin"].dt.tz)
+    shared = fit_shared([(t, x) for t, o, x in rel if o <= train_end], bp["min_tickers"])
+    clean, stats = strip(rel, shared, bp["lookback"], bp["min_keep"])
+    fl["raw_sha"] = fl["sha"]
+    fl.loc[live, "sha"] = [sha(c) for c in clean]
+    fl.loc[live, "chars"] = [len(c) for c in clean]
+    texts = {**{h: texts[h] for h in fl.loc[fl.source == "missing", "sha"]}, **dict(zip(fl.loc[live, "sha"], clean))}
+    before = sum(s["chars_before"] for s in stats)
+    bp_audit = {"settings": bp, "shared_sentences": len(shared), "chars_before": before, "chars_after": sum(s["chars_after"] for s in stats),
+                "cut_own_share": sum(s["cut_own"] for s in stats) / before, "cut_shared_share": sum(s["cut_shared"] for s in stats) / before,
+                "fallback_releases": sum(s["fallback"] for s in stats)}
+    print(f"boilerplate: kept {bp_audit['chars_after'] / before:.1%} of text, {len(shared)} shared sentences, {bp_audit['fallback_releases']} fallbacks")
 pd.DataFrame({"sha": list(texts), "text": list(texts.values())}).to_parquet(out / "texts.parquet", index=False)
 
 ekey = digest(cfg["encoder"])
@@ -182,6 +202,8 @@ audit = {
     "embedding_key": ekey,
     "splits": {}
 }
+if bp_audit:
+    audit["boilerplate"] = bp_audit
 for s, g in final.groupby("split", sort=False):
     fs = g["accessions"].str.split(";").explode()
     audit["splits"][s] = {"examples": len(g), "filings": int(fs.nunique()), "tickers": int(g["ticker"].nunique()), "origin_dates": int(g["origin"].nunique()), "first": str(g["origin"].min().date()), "last": str(g["origin"].max().date()), "exhibit_share": float(g["exhibit"].mean()), "median_tokens": float(g["tokens"].median()), "median_candidates": float(g["candidates"].median()), "donor_changed": float(g[f"changed_{cfg['donor_seed']}"].mean()), "median_donor_gap_days": float(g[f"gap_{cfg['donor_seed']}"].median())}
