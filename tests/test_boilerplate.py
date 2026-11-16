@@ -1,4 +1,4 @@
-from pipeline.boilerplate import fit_shared, key, sentences, strip
+from pipeline.boilerplate import NB, fit_shared, key, labeled, sentences, strip
 
 NEWS = "Revenue rose to a record this quarter on strong demand for every product line we sell today."
 LEGAL = "This press release contains forward-looking statements."
@@ -61,3 +61,57 @@ def test_fallback_keeps_mostly_boilerplate_release():
     assert texts[0] == text
     assert stats[0]["fallback"]
     assert stats[0]["chars_after"] == len(text)
+
+
+BP = ["Residual corporate interest expense is included in corporate and other.", "The webcast will be available for replay for two weeks.",
+      "All other trademarks are the property of their respective owners.", "Forward-looking statements speak only as of the date they are made."]
+NEWSY = ["Revenue rose 12% to $4.1 billion on strong demand.", "Operating margin improved to 21.5% from 19.0% a year ago.",
+         "The company raised its full-year outlook for earnings per share.", "Sales in the region fell 3% as orders slowed."]
+
+
+def nb_rows(tickers):
+    rows = [(t, s, 1) for t in tickers for s in BP] + [(t, s, 0) for t in tickers for s in NEWSY]
+    return [r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows]
+
+
+def test_labeled_skips_first_releases():
+    releases = [("A", q, f"{ABOUT} Quarter {q} sales were strong across every region.") for q in range(3)]
+    rows = labeled(releases, lookback=1)
+    assert [r[2] for r in rows] == [1, 0, 1, 0]
+    assert rows[0] == ("A", ABOUT, 1)
+
+
+def test_nb_catches_reworded_boilerplate():
+    nb = NB(min_companies=2, min_sentences=1).fit(*nb_rows(["A", "B", "C"]))
+    p = nb.proba(["Residual corporate interest expense is included in corporate & other.", "Revenue rose 9% to $3.0 billion on strong demand."])
+    assert p[0] > 0.7 > p[1]
+
+
+def test_nb_score_does_not_grow_with_length():
+    nb = NB(min_companies=2, min_sentences=1).fit(*nb_rows(["A", "B", "C"]))
+    one = "The webcast will be available for replay."
+    p = nb.proba([one, " ".join([one] * 5)])
+    assert abs(p[0] - p[1]) < 1e-9
+
+
+def test_nb_vocab_drops_one_company_words():
+    t, s, y = nb_rows(["A", "B", "C"])
+    nb = NB(min_companies=2, min_sentences=1).fit(t + ["A"], s + ["Acme invented the macintosh."], y + [1])
+    vocab = set(nb.cv.get_feature_names_out())
+    assert "macintosh" not in vocab and "webcast" in vocab
+
+
+def test_strip_with_nb_adds_cuts_only():
+    nb = NB(min_companies=2, min_sentences=1).fit(*nb_rows(["A", "B", "C"]))
+    text = f"{NEWS} The webcast will be available for replay for two weeks after the call."
+    plain, s0 = strip([("D", 1, text)])
+    texts, s1 = strip([("D", 1, text)], nb=nb, threshold=0.7)
+    assert plain[0] == text and s0[0]["cut_nb"] == 0
+    assert texts[0] == NEWS and s1[0]["cut_nb"] > 0
+
+
+def test_nb_never_cuts_a_sentence_with_a_number():
+    nb = NB(min_companies=2, min_sentences=1).fit(*nb_rows(["A", "B", "C"]))
+    text = f"{NEWS} The webcast will be available for replay for 14 days after the call."
+    texts, stats = strip([("D", 1, text)], nb=nb, threshold=0.0)
+    assert "replay for 14 days" in texts[0] and NEWS not in texts[0]
