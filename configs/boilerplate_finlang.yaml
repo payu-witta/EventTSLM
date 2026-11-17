@@ -1,0 +1,61 @@
+# same as xattn_finlang.yaml, with boilerplate sentences stripped before encoding
+seed: 0
+source_cohort: runs/pilot_continued/cohort
+prices: data/prices/closes.parquet
+events: data/events/events.parquet
+raw: data/events/raw/filings
+context_len: 260
+horizons: [5, 20]
+splits:
+  train: ["2014-01-01", "2019-11-25"]
+  val: ["2020-01-02", "2021-11-26"]
+  test: ["2022-01-03", "2026-09-17"]
+
+backbone:
+  name: exaone
+  checkpoint: LG-AI-Research/EXAONE-Forecast-for-Finance-1.0
+  revision: e9d7c4e8dcbbb5d0b559c41fddeb409dac152c53
+comparator:
+  name: timestral
+  checkpoint: mistralai/Timestral-28M
+  revision: 180698bbf5a50dda3516aa6419798437fb03a430
+
+encoder:
+  name: sentence
+  model_id: FinLang/finance-embeddings-investopedia
+  revision: 37d7594d02e3d656a241e099e39ac50ab921f999
+  chunk: 448
+  overlap: 32
+  batch_size: 64
+min_chars: 200
+
+fusion:
+  name: cross_attention
+  d_fusion: 256
+  n_heads: 4
+  gate_init: 0.0
+  query_norm: true
+  age_buckets: 0
+  max_chunks: 64
+
+seeds: [0, 1, 2]
+lr: 0.001
+weight_decay: 0.01
+clip: 1.0
+batch: 16
+epochs: 30
+patience: 5
+
+donor_days: 90
+donor_seed: 1000
+swap_seeds: [1001, 1002, 1003]
+
+block: 40
+block_sensitivity: [20, 60]
+resamples: 5000
+boot_seed: 0
+
+boilerplate:
+  lookback: 4
+  min_tickers: 10
+  min_keep: 0.2
