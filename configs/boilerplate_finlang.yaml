@@ -1,6 +1,6 @@
 # same as xattn_finlang.yaml, with boilerplate sentences stripped before encoding
 seed: 0
-source_cohort: runs/pilot_continued/cohort
+source_cohort: runs/boilerplate/cohort
 prices: data/prices/closes.parquet
 events: data/events/events.parquet
 raw: data/events/raw/filings
@@ -57,5 +57,9 @@ boot_seed: 0
 
 boilerplate:
   lookback: 4
-  min_tickers: 10
   min_keep: 0.2
+  nb:
+    alpha: 1.0
+    min_companies: 10
+    min_sentences: 5
+    threshold: 0.7
