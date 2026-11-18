@@ -72,6 +72,29 @@ Alternative encoders are loaded through sentence-transformers:
 
 Exact revisions are pinned in `configs/`.
 
+## Boilerplate filter
+
+`configs/boilerplate_bge.yaml` and `configs/boilerplate_finlang.yaml` are the cross-attention configs with repeated sentences removed from each release before encoding. The filter runs in the cohort build, so the run has three steps:
+
+```
+python scripts/build_earnings.py --config configs/boilerplate_bge.yaml --out runs/boilerplate --device cuda
+python scripts/build_chunks.py --config configs/boilerplate_bge.yaml --out runs/boilerplate_bge
+python scripts/run_xattn.py --config configs/boilerplate_bge.yaml --out runs/boilerplate_bge
+```
+
+Both configs read the filtered cohort from `runs/boilerplate/cohort` through `source_cohort`, so the FinLang run reuses the first step. `build_earnings.py` refuses a `boilerplate` config without its own `--out`, because the default would overwrite the locked cohort in `runs/pilot_continued`.
+
+The `boilerplate` block takes these keys:
+
+`lookback`
+- a sentence is cut when the same company printed it word for word in one of its last `lookback` filings, ordered by availability time. Numbers are part of the comparison, so a sentence with new figures is kept.
+
+`min_keep`
+- a release is kept whole when less than this share of its characters would survive
+
+`nb`
+- optional Naive Bayes step that also cuts reworded boilerplate. It trains on the sentences the repeat rule cut or kept in the train period, and never cuts a sentence holding a number. Its keys are `alpha` (smoothing), `min_companies` (a token must be used by this many companies), `min_sentences` (and appear in this many sentences) and `threshold` (cut at this score or above). Leave the block out to run the repeat rule alone.
+
 ## Leakage audit
 
 Run `python scripts/audit_data.py --help` for read-only event, SEC timestamp, price, donor and cohort checks. Supply the cohort arrays and embedding cache to check saved tensors against their sources. Supply raw prices to list context and label windows that cross corporate actions. The report lists which checks ran and separates errors from review warnings.
