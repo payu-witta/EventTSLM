@@ -63,6 +63,7 @@ ap.add_argument("--main-chars", type=int, default=3000)
 ap.add_argument("--ex-chars", type=int, default=5000)
 ap.add_argument("--amendments", action="store_true")
 ap.add_argument("--force", action="store_true")
+ap.add_argument("--items", nargs="+", default=None, help="only fetch 8-Ks that list one of these items, e.g. 2.02 for earnings")
 args = ap.parse_args()
 
 out = Path(args.out)
@@ -71,6 +72,8 @@ tickers = sorted(set(Path(args.universe).read_text().split()))
 mf = out / "manifest.json"
 pq = out / "events.parquet"
 params = {"start": args.start, "main_chars": args.main_chars, "ex_chars": args.ex_chars, "amendments": args.amendments}
+if args.items:
+    params["items"] = sorted(args.items)
 if not args.force and pq.exists() and mf.exists():
     old = json.loads(mf.read_text())
     if old["tickers"] == tickers and old["params"] == params:
@@ -202,6 +205,8 @@ fl = pd.concat(parts)
 forms = ["8-K", "8-K/A"] if args.amendments else ["8-K"]
 n_amend = int(((fl["form"] == "8-K/A") & (fl["filingDate"] >= args.start)).sum()) if not args.amendments else 0
 fl = fl[fl["form"].isin(forms) & (fl["filingDate"] >= args.start)]
+if args.items:
+    fl = fl[fl["items"].fillna("").str.split(",").map(lambda v: bool(set(args.items) & {c.strip() for c in v}))]
 fl = fl.drop_duplicates(["ticker", "accessionNumber"]).sort_values(["ticker", "acceptanceDateTime"]).reset_index(drop=True)
 print(f"{len(fl)} filings for {len(tickers)} tickers, fetching documents at {args.rate}/s")
 
