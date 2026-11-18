@@ -17,7 +17,7 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 from encoders import ENCODERS
 from encoders.transforms import pool
-from pipeline.boilerplate import NB, fit_shared, labeled, strip
+from pipeline.boilerplate import clean_cohort
 from pipeline.data import load_closes
 from pipeline.earnings import aggregate, assign_splits, check_label_gaps, donor_candidates, draw_donors, is_earnings, metadata, price_windows, sha, utc
 from pipeline.events import check_causal, load_events
@@ -32,6 +32,8 @@ ap.add_argument("--offline", action="store_true", help="never fetch; an uncached
 args = ap.parse_args()
 
 cfg = yaml.safe_load(open(args.config))
+if cfg.get("boilerplate") and Path(args.out).resolve() == (root / "runs" / "pilot_continued").resolve():
+    raise SystemExit("a boilerplate config needs its own --out, the default holds the locked cohort")
 out = Path(args.out) / "cohort"
 out.mkdir(parents=True, exist_ok=True)
 raw = root / cfg["raw"]
@@ -104,27 +106,8 @@ print(f"sources: {fl.source.value_counts().to_dict()}, exhibit kinds: {fl.exhibi
 
 bp, bp_audit = cfg.get("boilerplate"), None
 if bp:
-    # cleaned text gets its own sha, so a raw embedding can never be reused for it
-    live = fl.index[fl.source != "missing"]
-    rel = [(fl.at[i, "ticker"], fl.at[i, "origin"], texts[fl.at[i, "sha"]]) for i in live]
-    # the shared rule only learns from the train period
-    train_end = pd.Timestamp(cfg["splits"]["train"][1], tz=fl["origin"].dt.tz)
-    shared = fit_shared([(t, x) for t, o, x in rel if o <= train_end], bp["min_tickers"])
-    # optional Naive Bayes, trained on the own-template rule's labels from the train period, cuts reworded boilerplate too
-    nb, o = None, bp.get("nb")
-    if o:
-        nb_tickers, nb_sents, nb_labels = zip(*labeled([r for r in rel if r[1] <= train_end], bp["lookback"]))
-        nb = NB(o["alpha"], o["min_companies"], o["min_sentences"]).fit(nb_tickers, nb_sents, nb_labels)
-    clean, stats = strip(rel, shared, bp["lookback"], bp["min_keep"], nb, o["threshold"] if o else 1.0)
-    fl["raw_sha"] = fl["sha"]
-    fl.loc[live, "sha"] = [sha(c) for c in clean]
-    fl.loc[live, "chars"] = [len(c) for c in clean]
-    texts = {**{h: texts[h] for h in fl.loc[fl.source == "missing", "sha"]}, **dict(zip(fl.loc[live, "sha"], clean))}
-    before = sum(s["chars_before"] for s in stats)
-    bp_audit = {"settings": bp, "shared_sentences": len(shared), "chars_before": before, "chars_after": sum(s["chars_after"] for s in stats),
-                "cut_own_share": sum(s["cut_own"] for s in stats) / before, "cut_shared_share": sum(s["cut_shared"] for s in stats) / before, "cut_nb_share": sum(s["cut_nb"] for s in stats) / before,
-                "fallback_releases": sum(s["fallback"] for s in stats)}
-    print(f"boilerplate: kept {bp_audit['chars_after'] / before:.1%} of text, {len(shared)} shared sentences, {bp_audit['fallback_releases']} fallbacks")
+    fl, texts, bp_audit = clean_cohort(fl, texts, bp, cfg["splits"]["train"][1])
+    print(f"boilerplate: kept {bp_audit['chars_after'] / bp_audit['chars_before']:.1%} of text, {bp_audit['fallback_releases']} fallbacks")
 pd.DataFrame({"sha": list(texts), "text": list(texts.values())}).to_parquet(out / "texts.parquet", index=False)
 
 ekey = digest(cfg["encoder"])
