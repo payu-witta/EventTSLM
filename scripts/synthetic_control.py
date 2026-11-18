@@ -73,6 +73,7 @@ ap.add_argument("--device", default="cuda")
 ap.add_argument("--drift", type=float, default=0.005, help="daily log drift after the origin, sign set by the text")
 ap.add_argument("--sizes", type=int, nargs=3, default=[1024, 256, 512], help="train, val and test examples")
 ap.add_argument("--epochs", type=int, help="override the config's epochs")
+ap.add_argument("--seed", type=int, default=0, help="seeds the synthetic data, the filler draws and the fusion init; 0 reproduces the original run")
 args = ap.parse_args()
 
 torch.backends.cudnn.allow_tf32 = False
@@ -83,7 +84,7 @@ if args.epochs is not None:
 xattn = cfg["fusion"]["name"] == "cross_attention"
 out = Path(args.out or root / "runs" / ("xattn" if xattn else "pilot_continued") / "synthetic")
 out.mkdir(parents=True, exist_ok=True)
-rng = np.random.default_rng(0)
+rng = np.random.default_rng(args.seed)
 t0 = time.time()
 
 
@@ -109,7 +110,7 @@ tr, va, te = [torch.arange(n[i], n[i + 1], device=args.device) for i in range(3)
 enc = build(ENCODERS, cfg["encoder"], device=args.device)
 if xattn:
     # separate rng keeps the FiLM draws unchanged
-    frng = np.random.default_rng(1)
+    frng = np.random.default_rng(args.seed + 1)
     hi = min(32, cfg["fusion"].get("max_chunks") or 32)
     L = frng.integers(min(8, hi), hi + 1, len(texts))
     pos = frng.integers(0, L)
@@ -146,7 +147,7 @@ u = torch.zeros(len(ctx), 4, device=dev)
 true = {h: tgt[:, h - 1] / ctx[:, -1] - 1 for h in cfg["horizons"]}
 sc = torch.tensor([np.abs(true[h][tr.cpu().numpy()]).mean() for h in cfg["horizons"]], dtype=torch.float32, device=dev)
 
-res = {"drift": args.drift, "n": {"train": len(tr), "val": len(va), "test": len(te)}, "held_out_test_templates": True}
+res = {"drift": args.drift, "seed": args.seed, "n": {"train": len(tr), "val": len(va), "test": len(te)}, "held_out_test_templates": True}
 if xattn:
     zc = torch.tensor(z[ids] * keep[..., None], device=dev)
     tm = torch.tensor(keep, device=dev)
@@ -159,10 +160,10 @@ else:
     runs = [("native", zt, None), ("no_text", torch.zeros_like(zt), None), ("text", zt, None)]
 for name, zz, kw in runs:
     if name == "native":
-        model.reset(0)
+        model.reset(args.seed)
         hist, ep = None, 0
     else:
-        hist, ep = fit(model, cache, zz, u, y0, tgt_t, tr, va, sel, taus, cfg["horizons"], sc, cfg, 0, extra=kw)
+        hist, ep = fit(model, cache, zz, u, y0, tgt_t, tr, va, sel, taus, cfg["horizons"], sc, cfg, args.seed, extra=kw)
     q = predict(model, cache, zz, u, te, 20, extra=kw)
     p = pinball(q, y0[te], tgt_t[te], sel, taus, cfg["horizons"]).mean(dim=0).tolist()
     med = (q.sort(dim=1).values[:, int(np.flatnonzero(np.isclose(bb.levels, 0.5))[0]), 4] / y0[te] - 1).cpu().numpy()
