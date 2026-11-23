@@ -1,0 +1,14 @@
+# separate environment for scripts/score_sentences.py: GLiDE needs a newer transformers than EXAONE
+# weights: huggingface.co/fastino/GLiDE-0.8B (Fastino Community License), triton and flash-linear-attention are CUDA only
+torch==2.14.0
+transformers==5.17.0
+tokenizers==0.23.2
+safetensors==0.8.0
+huggingface_hub==1.33.0
+jinja2==3.1.6
+numpy
+pandas
+pyarrow
+scipy
+scikit-learn
+exchange_calendars
