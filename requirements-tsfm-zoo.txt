@@ -1,0 +1,16 @@
+# separate environment for scripts/tsfm_zoo/forecast.py with tirex, timesfm, moirai2 and toto (uni2ts pins numpy<2 and torch 2.4, which clash with the main env)
+# chronos2, chronos_bolt, chronos2rand, timestral and exaone run in the main .venv
+gluonts==0.14.4
+huggingface-hub==0.36.2
+jax==0.6.1
+numpy==1.26.4
+pandas==2.1.4
+pyarrow==16.1.0
+safetensors==0.8.0
+setuptools==80.10.2
+timesfm==3.0.2
+tirex-ts==1.4.2
+torch==2.4.1
+toto-ts==0.2.0
+transformers==4.52.1
+uni2ts==2.0.0
