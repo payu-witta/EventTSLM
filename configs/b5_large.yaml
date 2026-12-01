@@ -1,0 +1,54 @@
+# week 2 B5: the large-cap baseline under the same years as configs/smallcap.yaml
+seed: 0
+prices: data/prices/closes.parquet
+events: data/events/events.parquet
+raw: data/events/raw/filings
+context_len: 260
+horizons: [5, 20]
+# origins allowed in each split; labels may not reach the next split's first session (checked)
+splits:
+  train: ["2014-01-01", "2019-11-25"]
+  val: ["2020-01-02", "2021-11-26"]
+  # 2024 onward stays unread for a later confirmation
+  test: ["2022-01-03", "2023-11-27"]
+
+backbone:
+  name: exaone
+  checkpoint: LG-AI-Research/EXAONE-Forecast-for-Finance-1.0
+  revision: e9d7c4e8dcbbb5d0b559c41fddeb409dac152c53
+# frozen secondary comparator
+comparator:
+  name: timestral
+  checkpoint: mistralai/Timestral-28M
+  revision: 180698bbf5a50dda3516aa6419798437fb03a430
+
+encoder:
+  name: sentence
+  model_id: BAAI/bge-small-en-v1.5
+  revision: 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
+  chunk: 448
+  overlap: 32
+  batch_size: 64
+# cleaned text shorter than this counts as unusable
+min_chars: 200
+
+fusion:
+  name: film
+  hidden: 32
+
+seeds: [0, 1, 2]
+lr: 0.001
+weight_decay: 0.01
+clip: 1.0
+batch: 16
+epochs: 30
+patience: 5
+
+donor_days: 90
+donor_seed: 1000
+swap_seeds: [1001, 1002, 1003]
+
+block: 40
+block_sensitivity: [20, 60]
+resamples: 5000
+boot_seed: 0

@@ -226,7 +226,8 @@ tn = idx["test"]
 w = {"context": ctx[tn], "target": tgt[tn], "ticker": ex["ticker"].to_numpy()[tn], "origin": ex["origin"].to_numpy()[tn]}
 Q = {"persistence": Persistence().predict(w["context"], H), bname: (levels, to_numpy(native(te)))}
 t = time.time()
-Q[cname] = build(BACKBONES, cfg["comparator"], device=dev).predict(w["context"], H)
+# timestral's scaler casts to float64, which mps does not support, and the 28M comparator is quick on cpu
+Q[cname] = build(BACKBONES, cfg["comparator"], device="cpu" if dev == "mps" else dev).predict(w["context"], H)
 cname_s = time.time() - t
 for k, st in states.items():
     model.fusion.load_state_dict(st)
