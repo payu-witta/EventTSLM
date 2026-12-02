@@ -32,3 +32,8 @@ logs/
 *.ckpt
 *.pt
 *.bin
+*.pth
+*.zip
+outputs/
+moment_model/
+models/
